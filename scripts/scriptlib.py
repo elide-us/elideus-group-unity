@@ -2642,9 +2642,9 @@ async def uninstall(conn, pkg_name: str, confirm: bool = False) -> None:
 # =============================================================================
 
 async def init_admin(conn) -> None:
-  client_id = os.getenv('MICROSOFT_CLIENT_ID')
+  client_id = os.getenv('ENTRA_CLIENT_ID')
   if not client_id:
-    raise RuntimeError('MICROSOFT_CLIENT_ID not set')
+    raise RuntimeError('ENTRA_CLIENT_ID not set')
   try:
     from azure.identity import InteractiveBrowserCredential  # type: ignore
   except Exception as e:

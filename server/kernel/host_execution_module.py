@@ -77,15 +77,6 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #   host_execution_providers/aca_transaction_worker (the heartbeat loop)
 # ----------------------------------------------------------------------------
 
-# The registry operations this executor dispatches (kernel-owned bootstrap rows).
-REGISTER = "db:service:host:register:1"
-SEAL = "db:service:host:seal:1"
-SET_STATUS = "db:service:host:set_status:1"
-HEARTBEAT = "db:service:host:heartbeat:1"
-READ = "db:service:host:read:1"
-RELEASE_STALE = "db:service:host:release_stale:1"
-RELOAD = "db:service:host:reload:1"
-
 # The worker cadence and the stale grace live in system configuration, not in code.
 HEARTBEAT_KEY = "host_heartbeat_seconds"
 GRACE_KEY = "stale_grace_seconds"
@@ -127,7 +118,7 @@ class HostExecutionModule(BaseModule):
     self._host_guid = host_key(namespace, hostname)
     key_guid = instance_key(namespace, hostname)
     # Parameter order is the operation's input model order.
-    await self._one(REGISTER, {
+    await self._one("db:service:host:register:1", {
       "key_guid": key_guid,
       "ref_status_enum_guid": self._status(self._host_status.STARTING),
       "pub_host_name": hostname,
@@ -154,7 +145,7 @@ class HostExecutionModule(BaseModule):
     return self._key_guid
 
   async def seal(self, context: SecurityContext) -> None:
-    await self._one(SEAL, {
+    await self._one("db:service:host:seal:1", {
       "ref_status_enum_guid": self._status(self._host_status.SEALED),
       "ref_core_package_guid": self._core_guid,
       "key_guid": self.instance_key(),
@@ -162,13 +153,13 @@ class HostExecutionModule(BaseModule):
     logger.info("Host %s SEALED", self._key_guid)
 
   async def set_status(self, context: SecurityContext, status: IntEnum) -> None:
-    await self._one(SET_STATUS, {"ref_status_enum_guid": self._status(status), "key_guid": self.instance_key()}, context)
+    await self._one("db:service:host:set_status:1", {"ref_status_enum_guid": self._status(status), "key_guid": self.instance_key()}, context)
     logger.info("Host %s %s", self._key_guid, status.name)
 
   async def reload(self, context: SecurityContext, key_guid: str) -> None:
     # The workflow side's one write. Only a live, sealed host can be asked to
     # reload; any other target affects no row and raises.
-    await self._one(RELOAD, {
+    await self._one("db:service:host:reload:1", {
       "ref_status_enum_guid": self._status(self._host_status.RELOADING),
       "key_guid": key_guid,
       "ref_sealed_enum_guid": self._status(self._host_status.SEALED),
@@ -179,8 +170,8 @@ class HostExecutionModule(BaseModule):
     await self._reload.wait()
 
   async def observe(self) -> bool:
-    await self._one(HEARTBEAT, {"key_guid": self.instance_key()}, self._kernel)
-    raw = await self._database.query(DBRequest(READ, {"key_guid": self._key_guid}, self._kernel))
+    await self._one("db:service:host:heartbeat:1", {"key_guid": self.instance_key()}, self._kernel)
+    raw = await self._database.query(DBRequest("db:service:host:read:1", {"key_guid": self._key_guid}, self._kernel))
     row = raw if isinstance(raw, dict) else (raw[0] if raw else None)
     if row is None:
       raise RuntimeError("host row %s not found" % self._key_guid)
@@ -201,13 +192,13 @@ class HostExecutionModule(BaseModule):
       raise RuntimeError("%s affected %s rows, expected 1" % (op, affected))
 
   async def on_seal(self):
-    affected = await self._database.execute(DBRequest(RELEASE_STALE, {
+    affected = await self._database.execute(DBRequest("db:service:host:release_stale:1", {
       "ref_status_enum_guid": self._status(self._host_status.STOPPED),
       "ref_stopped_enum_guid": self._status(self._host_status.STOPPED),
       "pub_grace_seconds": self._grace,
     }, self._kernel))
     if affected is None or affected < 0:
-      raise RuntimeError("%s did not run" % RELEASE_STALE)
+      raise RuntimeError("db:service:host:release_stale:1 did not run")
     if affected:
       logger.warning("Marked %d stale host(s) STOPPED", affected)
     await self._worker.start()

@@ -9,23 +9,8 @@ from server.helpers import pascal_to_snake
 logger = logging.getLogger(__name__.split('.')[-1])
 
 # ----------------------------------------------------------------------------
-# The IoGateway envelope: IoRequest in, IoResponse out.
-# ----------------------------------------------------------------------------
-# The normalization layer every crossing of the application boundary passes
-# through, in or out: HTTPRequest -> RPCRequest -> IoRequest -> Provider ->
-# IoResponse -> RPCResponse -> HTTPResponse. The shape follows the workflow
-# step document: the request names its channel (the provider's stem, e.g.
-# 'discord'), the operation that channel performs, the name of the model its
-# parameters are written in, and the parameters themselves as JSON text; the
-# correlation key ties a response and its log lines to the request. The
-# response says whether the operation succeeded, names the model its result
-# is written in ('void' when there is none), and carries the result as JSON
-# text or the error.
-#
-# credential is what the caller presented to identify itself (the RPC
-# channel: the Authorization bearer value), None when nothing was presented.
-# It is never logged and never written: it is left out of the record's repr
-# and str, and no code formats it into a line.
+# IoRequest, IoResponse, DiscordGuild (future models): Defined here as stubs
+# until the Setup package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class IoRequest(BaseModel):

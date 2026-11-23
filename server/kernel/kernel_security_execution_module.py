@@ -2,7 +2,7 @@ import asyncio, logging, uuid
 
 from fastapi import FastAPI
 
-from . import BaseModule, SecurityContext, kernel_context
+from . import AccessDenied, BaseModule, SecurityContext, kernel_context
 from .database_operations_module import DatabaseOperationsModule, DBRequest
 from .environment_variables_module import EnvironmentVariablesModule
 from .host_operations_module import HostOperationsModule
@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # A context is carried in memory. It has a row only when a row refers to it:
 # the kernel context's row is written at startup (the operations gate records
 # its refusals under it), and any other context's row is written the first
-# time a denial is recorded under it. A call that is not logged writes
+# time a denial is recorded under it, or when a caller records it before it
+# writes a row that names it (a grant). A call that is not logged writes
 # nothing.
 #
 # Startup writes the KERNEL context row (kernel_context(NS_HASH, hostname))
@@ -48,6 +49,13 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #     refuses AFTER this returns. A failed write is logged, never raised: the
 #     refusal stands either way.
 #
+#   record(context) -> None
+#     The context's own row, written when this process has not written it:
+#     the step a caller takes before it writes a row that refers to the
+#     context (a grant names the context that granted it). Without a context
+#     the operations gate records the refusal and raises; a failed write
+#     raises.
+#
 # -- Dependencies ------------------------------------------------------------
 #   DatabaseOperationsModule — both writes are named operations.
 #   EnvironmentVariablesModule — NS_HASH and the hostname.
@@ -55,9 +63,6 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #     points at exists before its row is written.
 # ----------------------------------------------------------------------------
 
-# The two security operations this executor dispatches (kernel-owned bootstrap rows).
-CONTEXTS_CREATE = "db:security:contexts:create:1"
-DENIALS_CREATE = "db:security:denials:create:1"
 # pub_subject is NVARCHAR(256).
 SUBJECT_LENGTH = 256
 
@@ -135,7 +140,7 @@ class KernelSecurityExecutionModule(BaseModule):
       except Exception as e:
         logger.error("Context row write failed before a denial (%s %s): %s", layer, reason, e)
       # Parameter order is the operation's input model order.
-      affected = await self._database.execute(DBRequest(DENIALS_CREATE, {
+      affected = await self._database.execute(DBRequest("db:security:denials:create:1", {
         "key_guid": str(uuid.uuid4()).upper(),
         "ref_package_guid": None,
         "ref_context_guid": context.key_guid,
@@ -145,11 +150,19 @@ class KernelSecurityExecutionModule(BaseModule):
         "pub_subject": subject,
       }, context))
       if affected != 1:
-        raise RuntimeError("%s affected %s rows, expected 1" % (DENIALS_CREATE, affected))
+        raise RuntimeError("%s affected %s rows, expected 1" % ("db:security:denials:create:1", affected))
       # The denial landed, so its context row exists.
       self._recorded.add(context.key_guid)
     except Exception as e:
       logger.error("Denial write failed (%s %s %s): %s", layer, reason, subject, e)
+
+  async def record(self, context: SecurityContext) -> None:
+    # Deny path first: without a context the operations gate records the
+    # refusal (ACCESS, NO_CONTEXT) and raises.
+    if not isinstance(context, SecurityContext):
+      await self._database.execute(DBRequest("db:security:contexts:create:1", {}, context))
+      raise AccessDenied("ACCESS", "NO_CONTEXT", "db:security:contexts:create:1")
+    await self._record(context)
 
   async def _record(self, context: SecurityContext) -> None:
     # A context's row, once per process, the first time a row refers to it.
@@ -164,7 +177,7 @@ class KernelSecurityExecutionModule(BaseModule):
   async def _write_context(self, context: SecurityContext) -> None:
     # Parameter order is the operation's input model order. The row is
     # operational data: no package.
-    affected = await self._database.execute(DBRequest(CONTEXTS_CREATE, {
+    affected = await self._database.execute(DBRequest("db:security:contexts:create:1", {
       "key_guid": context.key_guid,
       "ref_package_guid": None,
       "ref_actor_guid": context.ref_actor_guid,
@@ -176,7 +189,7 @@ class KernelSecurityExecutionModule(BaseModule):
       "pub_sealed": context.pub_sealed,
     }, context))
     if affected != 1:
-      raise RuntimeError("%s affected %s rows, expected 1" % (CONTEXTS_CREATE, affected))
+      raise RuntimeError("%s affected %s rows, expected 1" % ("db:security:contexts:create:1", affected))
 
   def _member(self, enum_type: str, name: str) -> str:
     # An enum member's row key by formula: <type>.<NAME>. An unknown name

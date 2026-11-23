@@ -14,12 +14,6 @@ from .kernel.kernel_enum_module import KernelEnumModule
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
-# The module listing (every contracts_modules row) and the package manifest:
-# both kernel bootstrap operations, cached before seal.
-MODULES_READ_ALL = "db:contracts:modules:read_all:1"
-MANIFEST_ROWS = "db:contracts:db:list_manifest_rows:1"
-# The declared module dependencies, by name (a kernel bootstrap operation).
-DEPENDENCIES_READ = "db:contracts:modules:read_dependencies:1"
 # The module_role members that are module files; providers and workers are
 # loaded by their executors, SERVICE rows (the two kernel services) are
 # never loaded.
@@ -200,8 +194,8 @@ class LifecycleManager:
 
   async def _check_listing(self, loaded: list[type]):
     database = self.modules.get(DatabaseOperationsModule)
-    listings = await self._read_rows(database, MODULES_READ_ALL, ModuleListing)
-    manifest = {package.key_guid: package for package in await self._read_rows(database, MANIFEST_ROWS, PackageManifestRow)}
+    listings = await self._read_rows(database, "db:contracts:modules:read_all:1", ModuleListing)
+    manifest = {package.key_guid: package for package in await self._read_rows(database, "db:contracts:db:list_manifest_rows:1", PackageManifestRow)}
 
     listed_names = {listing.pub_name for listing in listings}
     for module_class in loaded:
@@ -239,9 +233,9 @@ class LifecycleManager:
   async def _check_dependencies(self, database: DatabaseOperationsModule, listings: list[ModuleListing], loaded_names: set[str], namespace: uuid.UUID) -> int:
     # The boot gate: the noted get_module pairs against the declared rows.
     # Returns the number of noted pairs checked.
-    rows = await self._read_rows(database, DEPENDENCIES_READ, ModuleDependencyRow)
+    rows = await self._read_rows(database, "db:contracts:modules:read_dependencies:1", ModuleDependencyRow)
     if not rows:
-      self._refuse("%s returned no rows: the module graph cannot be checked" % DEPENDENCIES_READ)
+      self._refuse("db:contracts:modules:read_dependencies:1 returned no rows: the module graph cannot be checked")
     noted = set(self._noted)
     try:
       by_name = {listing.pub_name: listing for listing in listings}

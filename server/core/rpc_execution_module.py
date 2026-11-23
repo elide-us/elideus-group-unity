@@ -17,16 +17,8 @@ from .security_operations_module import SecurityOperationsModule
 logger = logging.getLogger(__name__.split('.')[-1])
 
 # ----------------------------------------------------------------------------
-# The RPC envelope: RpcRequest in, RpcResponse out.
-# ----------------------------------------------------------------------------
-# urn is exactly urn:<domain>:<subdomain>:<function>:<version>; params is the
-# JSON object text of the function's input fields other than context;
-# correlation_key ties the response and its log lines to the request.
-# The response says whether the call ran, names the output model ('void' when
-# there is no result), and carries the result JSON text or the error: on a
-# refusal the denial_reason member name; FAILED when the dispatched function
-# itself raised or its return could not be serialized (not a refusal: the
-# gates had passed).
+# RpcRequest, RpcResponse (future models): Defined here as stubs until the
+# Setup package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class RpcRequest(BaseModel):
@@ -110,9 +102,6 @@ class RpcFunction:
 #   SecurityOperationsModule (resolve_decoration, evaluate)
 # ----------------------------------------------------------------------------
 
-# The registry operations this module dispatches (core-owned rows).
-FUNCTIONS_READ = "db:contracts:urn:read_functions:1"
-GRANTS_READ = "db:contracts:urn:read_grants:1"
 NAMESPACE = "urn"
 CONTEXT_FIELD = "context"
 LAYER = "AUTHORIZATION"
@@ -148,7 +137,7 @@ class RpcExecutionModule(BaseModule):
     # A row that does not describe a dispatchable function is left out (and
     # so refused as UNKNOWN_TERM): the registry is a whitelist.
     grants: dict[str, tuple[set[str], set[str]]] = {}
-    for row in await self._rows(GRANTS_READ, context):
+    for row in await self._rows("db:contracts:urn:read_grants:1", context):
       key = str(row.get("key_guid") or "").upper()
       if not key:
         continue
@@ -159,7 +148,7 @@ class RpcExecutionModule(BaseModule):
         entitlements.add(str(row["ref_entitlement_guid"]).upper())
     functions: dict[str, RpcFunction] = {}
     duplicates: set[str] = set()
-    for row in await self._rows(FUNCTIONS_READ, context):
+    for row in await self._rows("db:contracts:urn:read_functions:1", context):
       entry = self._entry(row, grants)
       if entry is None:
         continue

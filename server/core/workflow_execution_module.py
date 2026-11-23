@@ -21,14 +21,8 @@ from .workflow_execution_providers import BaseWorkflowTaskProvider, BaseWorkflow
 logger = logging.getLogger(__name__.split('.')[-1])
 
 # ----------------------------------------------------------------------------
-# The step document: the contract a workflow definition is written in.
-# ----------------------------------------------------------------------------
-# A definition's pub_steps column holds one WorkflowSteps document. Each step
-# names the callee by its RPC URN (urn:<domain>:<subdomain>:<function>:<version>,
-# a function of the RPC registry), the name of that callee's input model, and
-# the literal parameter values keyed by the model's field names. The
-# definition is copied onto the queue row at declaration and the instance
-# runs from its copy.
+# WorkflowStep, WorkflowSteps (future models): Defined here as stubs until the
+# Setup package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class WorkflowStep(BaseModel):
@@ -112,9 +106,6 @@ class WorkflowSteps(BaseModel):
 #   workflow_execution_providers/*_provider, *_worker
 # ----------------------------------------------------------------------------
 
-# The definitions catalogue (service_workflow_definitions) is an internal accounting read: one registry operation
-# dispatched by name through the Database Manager at startup (Aaron 2026-11-02: the ME layer, not a provider).
-DEFINITIONS_READ_ALL = "db:workflow:definitions:read_all:1"
 TASK_PROVIDER = "async_transaction_provider"
 WORKER = "async_transaction_worker"
 BATCH_SEQUENCE = "workflow_batch"
@@ -178,8 +169,10 @@ class WorkflowExecutionModule(BaseModule):
     self.raise_ready()
 
   async def _reload(self):
+    # The definitions catalogue (service_workflow_definitions) is an internal accounting read: one registry operation
+    # dispatched by name through the Database Manager at startup (Aaron 2026-11-02: the ME layer, not a provider).
     # A startup read: the kernel context.
-    raw = await self._database.query(DBRequest(DEFINITIONS_READ_ALL, {}, self._kernel))
+    raw = await self._database.query(DBRequest("db:workflow:definitions:read_all:1", {}, self._kernel))
     rows = [] if raw is None else raw if isinstance(raw, list) else [raw]
     self._definitions = {row["pub_name"]: row for row in rows}
     if self._definitions:

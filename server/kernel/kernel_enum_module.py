@@ -45,9 +45,6 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #
 # ----------------------------------------------------------------------------
 
-# The enum operation this module dispatches (a kernel-owned bootstrap row).
-READ_ALL = "db:contracts:enums:read_all:1"
-
 
 class KernelEnumModule(BaseModule):
   def __init__(self, app: FastAPI):
@@ -62,7 +59,7 @@ class KernelEnumModule(BaseModule):
     await env.await_ready()
     kernel = kernel_context(uuid.UUID(env.get("NS_HASH")), env.get_hostname())
 
-    raw = await self._database.query(DBRequest(READ_ALL, {}, kernel))
+    raw = await self._database.query(DBRequest("db:contracts:enums:read_all:1", {}, kernel))
     if raw is None:
       logger.warning("No enum types found (empty tables)")
       self.raise_ready()

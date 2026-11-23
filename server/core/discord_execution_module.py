@@ -13,13 +13,8 @@ from .gateway_execution_providers import DiscordGuild
 logger = logging.getLogger(__name__.split('.')[-1])
 
 # ----------------------------------------------------------------------------
-# DiscordGuildRow: one row of system_discord_guilds, as the registry
-# operations return it. A guild is an organization (system_organizations,
-# kind DISCORD_GUILD); ref_organization_guid is NULL until this executor maps
-# it (tracked). ref_owner_user_guid is the one account user who owns the
-# guild, assigned through assign_guild_owner; pub_owner_id is the Discord
-# owner's snowflake, retained for billing. A guild row carries no financial
-# data: credits belong to a Finance package, not built (Aaron 2026-11-03).
+# DiscordGuildRow (future model): Defined here as a stub until the Setup
+# package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class DiscordGuildRow(BaseModel):
@@ -38,7 +33,8 @@ class DiscordGuildRow(BaseModel):
 
 
 # ----------------------------------------------------------------------------
-# GuildSyncResult: what a guild sync reports back to the Gateway's step.
+# GuildSyncResult (future model): Defined here as a stub until the Setup
+# package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class GuildSyncResult(BaseModel):
@@ -70,12 +66,6 @@ class GuildSyncResult(BaseModel):
 #   DatabaseOperationsModule, EnvironmentVariablesModule (NS_HASH)
 # ----------------------------------------------------------------------------
 
-GUILDS_TABLE = "system_discord_guilds"
-GUILDS_UPSERT = "db:discord:guilds:upsert:1"
-GUILDS_READ_ALL = "db:discord:guilds:read_all:1"
-GUILDS_MARK_LEFT = "db:discord:guilds:mark_left:1"
-GUILDS_ASSIGN_OWNER = "db:discord:guilds:assign_owner:1"
-
 
 class DiscordExecutionModule(BaseModule):
   def __init__(self, app: FastAPI):
@@ -96,9 +86,9 @@ class DiscordExecutionModule(BaseModule):
   async def sync_guilds(self, context: SecurityContext, guilds: list[DiscordGuild]) -> GuildSyncResult:
     seen = set()
     for guild in guilds:
-      key_guid = deterministic_guid(self._namespace, GUILDS_TABLE, str(guild.guild_id))
+      key_guid = deterministic_guid(self._namespace, "system_discord_guilds", str(guild.guild_id))
       # Parameter order is the operation's input model order.
-      await self._one(context, GUILDS_UPSERT, {
+      await self._one(context, "db:discord:guilds:upsert:1", {
         "key_guid": key_guid,
         "ref_package_guid": self._core_guid,
         "pub_guild_id": guild.guild_id,
@@ -111,20 +101,20 @@ class DiscordExecutionModule(BaseModule):
     left = 0
     for row in await self.guilds(context):
       if row.pub_left_on is None and row.pub_guild_id not in seen:
-        await self._one(context, GUILDS_MARK_LEFT, {"pub_guild_id": row.pub_guild_id})
+        await self._one(context, "db:discord:guilds:mark_left:1", {"pub_guild_id": row.pub_guild_id})
         left += 1
     logger.info("Discord guild sync: %d guild(s) synced, %d marked left", len(guilds), left)
     return GuildSyncResult(synced=len(guilds), left=left)
 
   async def guilds(self, context: SecurityContext) -> list[DiscordGuildRow]:
-    raw = await self._database.query(DBRequest(GUILDS_READ_ALL, {}, context))
+    raw = await self._database.query(DBRequest("db:discord:guilds:read_all:1", {}, context))
     rows = [] if raw is None else raw if isinstance(raw, list) else [raw]
     return [DiscordGuildRow.model_validate(row) for row in rows]
 
   async def assign_guild_owner(self, context: SecurityContext, guild_id: int, user_guid: str) -> None:
     # One account user owns a guild; the assignment can change. A guild the
     # registry does not hold affects no row and raises.
-    await self._one(context, GUILDS_ASSIGN_OWNER, {"ref_owner_user_guid": user_guid, "pub_guild_id": guild_id})
+    await self._one(context, "db:discord:guilds:assign_owner:1", {"ref_owner_user_guid": user_guid, "pub_guild_id": guild_id})
 
   async def _one(self, context: SecurityContext, op: str, params: dict) -> None:
     # One statement, one row, committed by the kernel: atomic by construction.

@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # Database schema version this kernel is built for. Setup mode compares it
 # with the database_version configuration row; the installer and migration
 # scripts are generated from it.
-DATABASE_VERSION = "0.2.3"
+DATABASE_VERSION = "0.2.4"
 
 # The code a host ends its process with when its registry row says
 # RELOADING, for the host runtime to restart it on: neither 0 (setup mode's
@@ -198,17 +198,8 @@ class BaseModule(ABC):
 
 
 # ----------------------------------------------------------------------------
-# ModuleListing: one row of etg.contracts_modules, as the module listing
-# operation (db:contracts:modules:read_all:1) returns it.
-# ----------------------------------------------------------------------------
-# The listing is the gate: the LifecycleManager refuses the boot when a
-# gathered module has no row here, or a loadable row (role MANAGER, EXECUTOR
-# or PRIMITIVE, not abstract) in a sealed package was not gathered. Role,
-# component and package are GUIDs (module_role enum, contracts_components
-# row, package manifest row); BaseModule itself has no role. The boot gate
-# compares the components of a noted get_module pair by
-# ref_component_guid. The lifecycle filters by role, abstract flag and
-# package in Python.
+# ModuleListing (future model): Defined here as a stub until the Setup package
+# generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class ModuleListing(BaseModel):
@@ -221,12 +212,8 @@ class ModuleListing(BaseModel):
 
 
 # ----------------------------------------------------------------------------
-# ModuleDependencyRow: one row of etg.contracts_modules_dependencies, as the
-# dependency operation (db:contracts:modules:read_dependencies:1) returns it.
-# ----------------------------------------------------------------------------
-# By name: the module, the module it depends on, and the kind (a
-# module_dependency_kind member name: REQUIRES, INHERITS or EXTENDS). The
-# boot gate compares these rows with the get_module pairs noted at startup.
+# ModuleDependencyRow (future model): Defined here as a stub until the Setup
+# package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class ModuleDependencyRow(BaseModel):
@@ -236,13 +223,8 @@ class ModuleDependencyRow(BaseModel):
 
 
 # ----------------------------------------------------------------------------
-# PackageManifestRow: one row of dbo.service_packages_manifest, as the
-# manifest operation (db:contracts:db:list_manifest_rows:1, output model
-# list_manifest_rows_output) returns it.
-# ----------------------------------------------------------------------------
-# The listing gate maps a listing's ref_package_guid to its package: a
-# loadable row whose package is missing from the manifest, or not sealed,
-# refuses the boot.
+# PackageManifestRow (future model): Defined here as a stub until the Setup
+# package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class PackageManifestRow(BaseModel):
@@ -253,17 +235,8 @@ class PackageManifestRow(BaseModel):
 
 
 # ----------------------------------------------------------------------------
-# SecurityContext: who is acting, carried by a unit of work. Frozen: a
-# context is never edited. It is not a token (the token is the client's
-# bearer) and it lives in memory: it has a system_security_contexts row only
-# when a row refers to it.
-# ----------------------------------------------------------------------------
-# Every database statement runs under one (DBRequest.context).
-# GUIDs are upper-case strings. The actor is who acts, the principal on whose
-# behalf; the parent is the context this one was minted under (None for a
-# root). channel is a security_channel member's row key; host and instance
-# are this process's registered service_hosts row. pub_sealed is the flag the
-# minting layer sets (False for the kernel context).
+# SecurityContext (future model): Defined here as a stub until the Setup
+# package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class SecurityContext(BaseModel):

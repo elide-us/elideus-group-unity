@@ -58,7 +58,8 @@
       "Agent(isolation:worktree)",
       "EnterWorktree",
       "Read(./.env)",
-      "Read(./**/.env)"
+      "Read(./**/.env)",
+      "mcp__1a3a1da6-1573-48fb-95bf-1fcbb98854bb__*"
     ]
   },
   "hooks": {
