@@ -67,7 +67,7 @@ class EntitlementsExecutionModule(BaseModule):
   async def _reload(self, context: SecurityContext):
     # The catalogue read, under the context of the work that asked for it:
     # the kernel context at startup, the caller's context after its write.
-    self._entitlements = {row["pub_name"]: row for row in await self._rows(context, "db:security:entitlements:read_all:1")}
+    self._entitlements = {row["pub_name"]: row for row in await self._rows(context, "db:service:security:entitlement_read_all:1")}
     if self._entitlements:
       logger.info("Loaded %d entitlements", len(self._entitlements))
     else:
@@ -85,7 +85,7 @@ class EntitlementsExecutionModule(BaseModule):
       raise ValueError("entitlement '%s' already exists" % name)
     key_guid = deterministic_guid(self._namespace, "service_security_entitlements", name)
     # Parameter order is the operation's input model order.
-    await self._one(context, "db:security:entitlements:create:1", {
+    await self._one(context, "db:service:security:entitlement_create:1", {
       "key_guid": key_guid,
       "ref_package_guid": package_guid,
       "pub_name": name,
@@ -100,7 +100,7 @@ class EntitlementsExecutionModule(BaseModule):
     row = self._entitlements.get(name)
     if row is None:
       raise KeyError("entitlement '%s' not found" % name)
-    await self._one(context, "db:security:entitlements:update:1", {
+    await self._one(context, "db:service:security:entitlement_update:1", {
       "pub_display": row["pub_display"] if display is None else display,
       "pub_notes": row.get("pub_notes") if notes is None else notes,
       "key_guid": row["key_guid"],
@@ -112,7 +112,7 @@ class EntitlementsExecutionModule(BaseModule):
     row = self._entitlements.get(name)
     if row is None:
       raise KeyError("entitlement '%s' not found" % name)
-    await self._one(context, "db:security:entitlements:delete:1", {"key_guid": row["key_guid"]})
+    await self._one(context, "db:service:security:entitlement_delete:1", {"key_guid": row["key_guid"]})
     await self._reload(context)
     logger.info("Deleted entitlement '%s'", name)
 

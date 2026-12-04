@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # facts (server/helpers.py, the hostname read by EnvironmentVariablesModule):
 # the HOST (pod or machine) by hostname, this INSTANCE (one process on it) by
 # hostname and pid. The registered row names the entry point that launched
-# the process: ref_entrypoint_guid = contracts_entrypoints:<UNITY_ENTRYPOINT>,
+# the process: ref_entrypoint_guid = entrypoints:<UNITY_ENTRYPOINT>,
 # the file name each launch script exports; a process started without it is
 # refused at startup (RuntimeError). The registered row is the
 # instance's; the host row is its parent (the table split lands in v0.1.8,
@@ -118,13 +118,13 @@ class HostExecutionModule(BaseModule):
     self._host_guid = host_key(namespace, hostname)
     key_guid = instance_key(namespace, hostname)
     # Parameter order is the operation's input model order.
-    await self._one("db:service:host:register:1", {
+    await self._one("db:service:hosts:host_register:1", {
       "key_guid": key_guid,
       "ref_status_enum_guid": self._status(self._host_status.STARTING),
       "pub_host_name": hostname,
       "pub_pid": os.getpid(),
       "pub_kernel_version": DATABASE_VERSION,
-      "ref_entrypoint_guid": deterministic_guid(namespace, "contracts_entrypoints", entrypoint),
+      "ref_entrypoint_guid": deterministic_guid(namespace, "entrypoints", entrypoint),
     }, self._kernel)
     self._key_guid = key_guid
     logger.info("Host %s registered (STARTING, kernel %s, pid %d)", key_guid, DATABASE_VERSION, os.getpid())
@@ -145,7 +145,7 @@ class HostExecutionModule(BaseModule):
     return self._key_guid
 
   async def seal(self, context: SecurityContext) -> None:
-    await self._one("db:service:host:seal:1", {
+    await self._one("db:service:hosts:host_seal:1", {
       "ref_status_enum_guid": self._status(self._host_status.SEALED),
       "ref_core_package_guid": self._core_guid,
       "key_guid": self.instance_key(),
@@ -153,13 +153,13 @@ class HostExecutionModule(BaseModule):
     logger.info("Host %s SEALED", self._key_guid)
 
   async def set_status(self, context: SecurityContext, status: IntEnum) -> None:
-    await self._one("db:service:host:set_status:1", {"ref_status_enum_guid": self._status(status), "key_guid": self.instance_key()}, context)
+    await self._one("db:service:hosts:host_set_status:1", {"ref_status_enum_guid": self._status(status), "key_guid": self.instance_key()}, context)
     logger.info("Host %s %s", self._key_guid, status.name)
 
   async def reload(self, context: SecurityContext, key_guid: str) -> None:
     # The workflow side's one write. Only a live, sealed host can be asked to
     # reload; any other target affects no row and raises.
-    await self._one("db:service:host:reload:1", {
+    await self._one("db:service:hosts:host_reload:1", {
       "ref_status_enum_guid": self._status(self._host_status.RELOADING),
       "key_guid": key_guid,
       "ref_sealed_enum_guid": self._status(self._host_status.SEALED),
@@ -170,8 +170,8 @@ class HostExecutionModule(BaseModule):
     await self._reload.wait()
 
   async def observe(self) -> bool:
-    await self._one("db:service:host:heartbeat:1", {"key_guid": self.instance_key()}, self._kernel)
-    raw = await self._database.query(DBRequest("db:service:host:read:1", {"key_guid": self._key_guid}, self._kernel))
+    await self._one("db:service:hosts:host_heartbeat:1", {"key_guid": self.instance_key()}, self._kernel)
+    raw = await self._database.query(DBRequest("db:service:hosts:host_read:1", {"key_guid": self._key_guid}, self._kernel))
     row = raw if isinstance(raw, dict) else (raw[0] if raw else None)
     if row is None:
       raise RuntimeError("host row %s not found" % self._key_guid)
@@ -183,7 +183,7 @@ class HostExecutionModule(BaseModule):
 
   def _status(self, status: IntEnum) -> str:
     # The enum row key the ops take until v0.1.8 moves them to the value.
-    return deterministic_guid(self._namespace, "contracts_primitives_enums", "host_status.%s" % status.name)
+    return deterministic_guid(self._namespace, "primitives_enums", "host_status.%s" % status.name)
 
   async def _one(self, op: str, params: dict, context: SecurityContext) -> None:
     # One statement, one row, committed by the kernel: atomic by construction.
@@ -192,13 +192,13 @@ class HostExecutionModule(BaseModule):
       raise RuntimeError("%s affected %s rows, expected 1" % (op, affected))
 
   async def on_seal(self):
-    affected = await self._database.execute(DBRequest("db:service:host:release_stale:1", {
+    affected = await self._database.execute(DBRequest("db:service:hosts:host_release_stale:1", {
       "ref_status_enum_guid": self._status(self._host_status.STOPPED),
       "ref_stopped_enum_guid": self._status(self._host_status.STOPPED),
       "pub_grace_seconds": self._grace,
     }, self._kernel))
     if affected is None or affected < 0:
-      raise RuntimeError("db:service:host:release_stale:1 did not run")
+      raise RuntimeError("db:service:hosts:host_release_stale:1 did not run")
     if affected:
       logger.warning("Marked %d stale host(s) STOPPED", affected)
     await self._worker.start()

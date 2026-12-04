@@ -13,14 +13,14 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # ----------------------------------------------------------------------------
 # KernelEnumModule
 # ----------------------------------------------------------------------------
-# Enumeration lookup backed by the contracts_primitives_enum_types (header)
-# and contracts_primitives_enums (line) tables.
+# Enumeration lookup backed by the primitives_enums_types (header)
+# and primitives_enums (line) tables.
 #
 # Each enum type is a row in the header table with a name (e.g.
 # "constraint_kind", "schema_source"). Each member is a row in the line
 # table FK'd to the header. This module loads the full join at startup,
-# through the operation db:contracts:enums:read_all:1 under the kernel
-# context (rows pub_name, cpe_members), and constructs one IntEnum class per
+# through the operation db:contracts:primitives:enum_read_all:1 under the kernel
+# context (rows pub_name, pe_members), and constructs one IntEnum class per
 # type via Python's functional API.
 #
 # The constructed classes are not declared statically anywhere. The
@@ -59,7 +59,7 @@ class KernelEnumModule(BaseModule):
     await env.await_ready()
     kernel = kernel_context(uuid.UUID(env.get("NS_HASH")), env.get_hostname())
 
-    raw = await self._database.query(DBRequest("db:contracts:enums:read_all:1", {}, kernel))
+    raw = await self._database.query(DBRequest("db:contracts:primitives:enum_read_all:1", {}, kernel))
     if raw is None:
       logger.warning("No enum types found (empty tables)")
       self.raise_ready()
@@ -68,9 +68,9 @@ class KernelEnumModule(BaseModule):
     rows = raw if isinstance(raw, list) else [raw]
     for row in rows:
       type_name = row["pub_name"]
-      # A type with no members has no cpe_members key: the nested FOR JSON
+      # A type with no members has no pe_members key: the nested FOR JSON
       # returns NULL and the key is omitted.
-      members = row.get("cpe_members")
+      members = row.get("pe_members")
       if not members:
         logger.warning("Enum type '%s' has no members; no class constructed", type_name)
         continue

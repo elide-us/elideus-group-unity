@@ -88,7 +88,7 @@ class DiscordExecutionModule(BaseModule):
     for guild in guilds:
       key_guid = deterministic_guid(self._namespace, "system_discord_guilds", str(guild.guild_id))
       # Parameter order is the operation's input model order.
-      await self._one(context, "db:discord:guilds:upsert:1", {
+      await self._one(context, "db:system:discord:guild_upsert:1", {
         "key_guid": key_guid,
         "ref_package_guid": self._core_guid,
         "pub_guild_id": guild.guild_id,
@@ -101,20 +101,20 @@ class DiscordExecutionModule(BaseModule):
     left = 0
     for row in await self.guilds(context):
       if row.pub_left_on is None and row.pub_guild_id not in seen:
-        await self._one(context, "db:discord:guilds:mark_left:1", {"pub_guild_id": row.pub_guild_id})
+        await self._one(context, "db:system:discord:guild_mark_left:1", {"pub_guild_id": row.pub_guild_id})
         left += 1
     logger.info("Discord guild sync: %d guild(s) synced, %d marked left", len(guilds), left)
     return GuildSyncResult(synced=len(guilds), left=left)
 
   async def guilds(self, context: SecurityContext) -> list[DiscordGuildRow]:
-    raw = await self._database.query(DBRequest("db:discord:guilds:read_all:1", {}, context))
+    raw = await self._database.query(DBRequest("db:system:discord:guild_read_all:1", {}, context))
     rows = [] if raw is None else raw if isinstance(raw, list) else [raw]
     return [DiscordGuildRow.model_validate(row) for row in rows]
 
   async def assign_guild_owner(self, context: SecurityContext, guild_id: int, user_guid: str) -> None:
     # One account user owns a guild; the assignment can change. A guild the
     # registry does not hold affects no row and raises.
-    await self._one(context, "db:discord:guilds:assign_owner:1", {"ref_owner_user_guid": user_guid, "pub_guild_id": guild_id})
+    await self._one(context, "db:system:discord:guild_assign_owner:1", {"ref_owner_user_guid": user_guid, "pub_guild_id": guild_id})
 
   async def _one(self, context: SecurityContext, op: str, params: dict) -> None:
     # One statement, one row, committed by the kernel: atomic by construction.

@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # ----------------------------------------------------------------------------
 # Executor (Execution) for the Users component: the account rows and the
 # identity links that say which provider identity is which account
-# (system_user_identities). Users has no provider layer: it has no external
+# (system_accounts_identities). Users has no provider layer: it has no external
 # client, so this module dispatches the account operations itself through
 # DatabaseOperationsModule.
 #
@@ -94,18 +94,18 @@ class UsersExecutionModule(BaseModule):
 
   async def resolve(self, context: SecurityContext, provider: str, subject: str) -> str | None:
     # Parameter order is the operation's input model order.
-    row = await self._database.query(DBRequest("db:account:identities:read_by_subject:1", {
+    row = await self._database.query(DBRequest("db:system:accounts:identity_read_by_subject:1", {
       "ref_provider_enum_guid": self._provider(provider),
       "pub_subject": subject,
     }, context))
     # One object, always. No answer is not "no link".
     if not isinstance(row, dict) or "ref_user_guid" not in row:
-      raise RuntimeError("db:account:identities:read_by_subject:1 did not answer")
+      raise RuntimeError("db:system:accounts:identity_read_by_subject:1 did not answer")
     user_guid = row["ref_user_guid"]
     if user_guid is None:
       return None
     if not isinstance(user_guid, str) or not user_guid:
-      raise RuntimeError("db:account:identities:read_by_subject:1 returned a row that is not an identity link")
+      raise RuntimeError("db:system:accounts:identity_read_by_subject:1 returned a row that is not an identity link")
     return user_guid.upper()
 
   async def first_seen(self, context: SecurityContext, provider: str, subject: str, tenant: str | None, email: str | None, display: str) -> str:
@@ -125,7 +125,7 @@ class UsersExecutionModule(BaseModule):
     user_guid = str(uuid.uuid4()).upper()
     # Parameter order is the operation's input model order.
     params = {
-      "key_guid": deterministic_guid(self._namespace, "system_user_identities", "%s.%s" % (provider, subject)),
+      "key_guid": deterministic_guid(self._namespace, "system_accounts_identities", "%s.%s" % (provider, subject)),
       "ref_user_guid": user_guid,
       "ref_kind_enum_guid": self._member("account_kind", ACCOUNT_KIND),
       "pub_email": email,
@@ -133,14 +133,14 @@ class UsersExecutionModule(BaseModule):
       "ref_provider_enum_guid": self._provider(provider),
       "pub_subject": subject,
       "pub_tenant": tenant,
-      "ref_role_grant_guid": deterministic_guid(self._namespace, "system_user_roles", "%s.%s" % (user_guid, DEFAULT_ROLE)),
+      "ref_role_grant_guid": deterministic_guid(self._namespace, "system_accounts_roles", "%s.%s" % (user_guid, DEFAULT_ROLE)),
       "ref_role_guid": deterministic_guid(self._namespace, "service_security_roles", DEFAULT_ROLE),
-      "ref_entitlement_grant_guid": deterministic_guid(self._namespace, "system_user_entitlements", "%s.%s" % (user_guid, DEFAULT_ENTITLEMENT)),
+      "ref_entitlement_grant_guid": deterministic_guid(self._namespace, "system_accounts_entitlements", "%s.%s" % (user_guid, DEFAULT_ENTITLEMENT)),
       "ref_entitlement_guid": deterministic_guid(self._namespace, "service_security_entitlements", DEFAULT_ENTITLEMENT),
       "ref_granted_context_guid": context.key_guid,
     }
     try:
-      row = await self._database.query(DBRequest("db:account:identities:first_seen:1", params, context))
+      row = await self._database.query(DBRequest("db:system:accounts:identity_first_seen:1", params, context))
     except AccessDenied:
       raise
     except Exception as e:
@@ -150,10 +150,10 @@ class UsersExecutionModule(BaseModule):
       existing = await self.resolve(context, provider, subject)
       if existing is not None:
         return existing
-      raise RuntimeError("db:account:identities:first_seen:1 failed") from None
+      raise RuntimeError("db:system:accounts:identity_first_seen:1 failed") from None
     created = row.get("key_guid") if isinstance(row, dict) else None
     if not isinstance(created, str) or created.upper() != user_guid:
-      raise RuntimeError("db:account:identities:first_seen:1 did not answer with the account it created")
+      raise RuntimeError("db:system:accounts:identity_first_seen:1 did not answer with the account it created")
     logger.info("First-seen account created (%s)", provider)
     return user_guid
 
@@ -168,7 +168,7 @@ class UsersExecutionModule(BaseModule):
     # An enum member's row key by formula: <type>.<NAME>.
     if self._namespace is None:
       raise RuntimeError("the module has not started")
-    return deterministic_guid(self._namespace, "contracts_primitives_enums", "%s.%s" % (enum_type, name))
+    return deterministic_guid(self._namespace, "primitives_enums", "%s.%s" % (enum_type, name))
 
   async def on_seal(self):
     pass

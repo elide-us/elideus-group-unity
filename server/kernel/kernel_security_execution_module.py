@@ -140,7 +140,7 @@ class KernelSecurityExecutionModule(BaseModule):
       except Exception as e:
         logger.error("Context row write failed before a denial (%s %s): %s", layer, reason, e)
       # Parameter order is the operation's input model order.
-      affected = await self._database.execute(DBRequest("db:security:denials:create:1", {
+      affected = await self._database.execute(DBRequest("db:system:security:denial_create:1", {
         "key_guid": str(uuid.uuid4()).upper(),
         "ref_package_guid": None,
         "ref_context_guid": context.key_guid,
@@ -150,7 +150,7 @@ class KernelSecurityExecutionModule(BaseModule):
         "pub_subject": subject,
       }, context))
       if affected != 1:
-        raise RuntimeError("%s affected %s rows, expected 1" % ("db:security:denials:create:1", affected))
+        raise RuntimeError("%s affected %s rows, expected 1" % ("db:system:security:denial_create:1", affected))
       # The denial landed, so its context row exists.
       self._recorded.add(context.key_guid)
     except Exception as e:
@@ -160,8 +160,8 @@ class KernelSecurityExecutionModule(BaseModule):
     # Deny path first: without a context the operations gate records the
     # refusal (ACCESS, NO_CONTEXT) and raises.
     if not isinstance(context, SecurityContext):
-      await self._database.execute(DBRequest("db:security:contexts:create:1", {}, context))
-      raise AccessDenied("ACCESS", "NO_CONTEXT", "db:security:contexts:create:1")
+      await self._database.execute(DBRequest("db:system:security:context_create:1", {}, context))
+      raise AccessDenied("ACCESS", "NO_CONTEXT", "db:system:security:context_create:1")
     await self._record(context)
 
   async def _record(self, context: SecurityContext) -> None:
@@ -177,7 +177,7 @@ class KernelSecurityExecutionModule(BaseModule):
   async def _write_context(self, context: SecurityContext) -> None:
     # Parameter order is the operation's input model order. The row is
     # operational data: no package.
-    affected = await self._database.execute(DBRequest("db:security:contexts:create:1", {
+    affected = await self._database.execute(DBRequest("db:system:security:context_create:1", {
       "key_guid": context.key_guid,
       "ref_package_guid": None,
       "ref_actor_guid": context.ref_actor_guid,
@@ -189,11 +189,11 @@ class KernelSecurityExecutionModule(BaseModule):
       "pub_sealed": context.pub_sealed,
     }, context))
     if affected != 1:
-      raise RuntimeError("%s affected %s rows, expected 1" % ("db:security:contexts:create:1", affected))
+      raise RuntimeError("%s affected %s rows, expected 1" % ("db:system:security:context_create:1", affected))
 
   def _member(self, enum_type: str, name: str) -> str:
     # An enum member's row key by formula: <type>.<NAME>. An unknown name
     # yields a key no row has; the write then fails on its foreign key.
     if self._namespace is None:
       raise RuntimeError("the module has not started")
-    return deterministic_guid(self._namespace, "contracts_primitives_enums", "%s.%s" % (enum_type, name))
+    return deterministic_guid(self._namespace, "primitives_enums", "%s.%s" % (enum_type, name))

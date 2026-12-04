@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #   UsersExecutionModule
 # ----------------------------------------------------------------------------
 
-# The column sizes of system_users and system_user_identities (UTF-16 units).
+# The column sizes of system_accounts_users and system_accounts_identities (UTF-16 units).
 DISPLAY_LENGTH = 128
 EMAIL_LENGTH = 256
 TENANT_LENGTH = 64

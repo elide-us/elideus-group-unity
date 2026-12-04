@@ -34,7 +34,7 @@ class RpcResponse(BaseModel):
   error: str | None = None
 
 
-# One dispatchable function, as db:contracts:urn:read_functions:1 and
+# One dispatchable function, as db:contracts:urn:function_read_all:1 and
 # read_grants:1 describe it. fields are the input model's fields other than
 # context, in order; roles and entitlements are the two gates (upper-case keys).
 @dataclass(frozen=True)
@@ -81,9 +81,9 @@ class RpcFunction:
 #   6. params is a JSON object whose keys are exactly the input fields other
 #      than context; a key named context      else MALFORMED_OP
 #   7. fn(context, **params), awaited when it returns an awaitable
-#   8. the return serialized by the output-model rule: a scalar is
-#      {"value": x}, a record {"item": {...}}, a list {"items": [...]}; None
-#      is no result and the model is 'void'.
+#   8. the return serialized by the output-model rule: one result is
+#      {"element": x}, a list {"elements": [...]}; None is no result and the
+#      model is 'void'.
 # An exception inside a check is that check's refusal. An AccessDenied raised
 # by the function itself was recorded by the layer that raised it; its reason
 # is answered as is. Any other failure of the function answers FAILED.
@@ -137,7 +137,7 @@ class RpcExecutionModule(BaseModule):
     # A row that does not describe a dispatchable function is left out (and
     # so refused as UNKNOWN_TERM): the registry is a whitelist.
     grants: dict[str, tuple[set[str], set[str]]] = {}
-    for row in await self._rows("db:contracts:urn:read_grants:1", context):
+    for row in await self._rows("db:contracts:urn:grant_read_all:1", context):
       key = str(row.get("key_guid") or "").upper()
       if not key:
         continue
@@ -148,7 +148,7 @@ class RpcExecutionModule(BaseModule):
         entitlements.add(str(row["ref_entitlement_guid"]).upper())
     functions: dict[str, RpcFunction] = {}
     duplicates: set[str] = set()
-    for row in await self._rows("db:contracts:urn:read_functions:1", context):
+    for row in await self._rows("db:contracts:urn:function_read_all:1", context):
       entry = self._entry(row, grants)
       if entry is None:
         continue
@@ -316,12 +316,10 @@ class RpcExecutionModule(BaseModule):
       return RpcResponse(ok=True, model=VOID, result=None, error=None)
     if entry.output_model is None:
       raise TypeError("the function returned a value and the registry names no output model")
-    if isinstance(result, BaseModel):
-      document = {"item": result.model_dump(mode="json")}
-    elif isinstance(result, list):
-      document = {"items": [self._plain(item) for item in result]}
+    if isinstance(result, list):
+      document = {"elements": [self._plain(element) for element in result]}
     else:
-      document = {"value": self._plain(result)}
+      document = {"element": self._plain(result)}
     return RpcResponse(ok=True, model=entry.output_model, result=json.dumps(document), error=None)
 
   def _plain(self, value):

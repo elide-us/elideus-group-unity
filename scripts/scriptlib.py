@@ -59,7 +59,7 @@ MANIFEST_TABLE = 'service_packages_manifest'
 
 
 def _qt(schema: str, name: str) -> str:
-  """Schema-qualified table reference, e.g. [etg].[contracts_db_tables]."""
+  """Schema-qualified table reference, e.g. [etg].[db_tables]."""
   return '[%s].[%s]' % (schema, name)
 
 
@@ -203,23 +203,23 @@ def _generate_alias(name: str, taken: set[str]) -> str:
 # =============================================================================
 #
 # Reads the live database via INFORMATION_SCHEMA and sys.*, populates the
-# contracts_db_* cluster with rows describing every table in KERNEL_SCHEMA and
+# db_* cluster with rows describing every table in KERNEL_SCHEMA and
 # MANIFEST_SCHEMA, minus tool-support tables: the ones SSMS files under
 # "System Tables", marked by the extended property
 # microsoft_database_tools_support (e.g. dbo.sysdiagrams). Skips are printed.
 #
 # Pass-based:
-#   1. Tables       -> contracts_db_tables        (never pub_seed_element: the
+#   1. Tables       -> db_tables        (never pub_seed_element: the
 #                      installer's seed set is authored, so _merge leaves it)
-#   2. Columns      -> contracts_db_columns       (+ pub_exclude_element by the
+#   2. Columns      -> db_columns       (+ pub_exclude_element by the
 #                      _excluded_from_seed name rule)
-#   3. Indexes      -> contracts_db_indexes
-#   4. Index cols   -> contracts_db_index_columns
-#   5. Constraints  -> contracts_db_constraints   (+ pub_delete_disposition from
+#   3. Indexes      -> db_indexes
+#   4. Index cols   -> db_indexes_columns
+#   5. Constraints  -> db_constraints   (+ pub_delete_disposition from
 #                      sys.foreign_keys.delete_referential_action, whose 0..3
 #                      numbering is the constraint_disposition enum)
-#   6. Constr cols  -> contracts_db_constraint_columns
-#   7. Modules      -> contracts_modules_* from the Python source (see
+#   6. Constr cols  -> db_constraints_columns
+#   7. Modules      -> modules_* from the Python source (see
 #                      "populate: modules" below)
 #
 # Idempotent via MERGE on deterministic key_guid. The pass flags
@@ -229,8 +229,8 @@ def _generate_alias(name: str, taken: set[str]) -> str:
 # is authored (the installer's seed set) and never written here.
 #
 # Ordinals. Three declaration tables are unique on (parent, pub_ordinal):
-# contracts_db_columns, contracts_db_constraint_columns and
-# contracts_modules_models_fields. A rebuild that reorders a table's columns
+# db_columns, db_constraints_columns and
+# modules_models_fields. A rebuild that reorders a table's columns
 # moves rows across ordinals, which the row-by-row MERGE cannot absorb: the
 # live row arriving at ordinal N collides with the stale row still holding N.
 # So each of those passes first PARKS every positive ordinal (negated; the
@@ -239,7 +239,7 @@ def _generate_alias(name: str, taken: set[str]) -> str:
 # migration dropped and did not declare. populate never deletes; the
 # migration declares. Already-parked rows are left alone (WHERE > 0), so a
 # re-run after a failure reports the same rows.
-# contracts_db_columns.pub_ordinal is a DECLARATION (Aaron 2026-11-02): the
+# db_columns.pub_ordinal is a DECLARATION (Aaron 2026-11-02): the
 # query ordering, never sys.columns.column_id. The columns pass keeps a
 # declared ordinal, takes column_id only on a table with no declarations,
 # and refuses a physical column with no row on a declared table.
@@ -247,21 +247,21 @@ def _generate_alias(name: str, taken: set[str]) -> str:
 
 # The parked rows of each ordinal table, named through the parent, for the fail-loud report.
 _ORDINAL_TABLES = {
-  'contracts_db_columns': (
+  'db_columns': (
     'SELECT t.pub_schema + \'.\' + t.pub_name + \'.\' + c.pub_name AS pub_name, -c.pub_ordinal AS pub_ordinal, c.key_guid '
     'FROM %s c JOIN %s t ON c.ref_table_guid = t.key_guid '
     'WHERE c.pub_ordinal < 0 ORDER BY 1 FOR JSON PATH'
-  ) % (_kt('contracts_db_columns'), _kt('contracts_db_tables')),
-  'contracts_db_constraint_columns': (
+  ) % (_kt('db_columns'), _kt('db_tables')),
+  'db_constraints_columns': (
     'SELECT k.pub_name + \'.\' + c.pub_name AS pub_name, -cc.pub_ordinal AS pub_ordinal, cc.key_guid '
     'FROM %s cc JOIN %s k ON cc.ref_constraint_guid = k.key_guid JOIN %s c ON cc.ref_column_guid = c.key_guid '
     'WHERE cc.pub_ordinal < 0 ORDER BY 1 FOR JSON PATH'
-  ) % (_kt('contracts_db_constraint_columns'), _kt('contracts_db_constraints'), _kt('contracts_db_columns')),
-  'contracts_modules_models_fields': (
+  ) % (_kt('db_constraints_columns'), _kt('db_constraints'), _kt('db_columns')),
+  'modules_models_fields': (
     'SELECT m.pub_name + \'.\' + f.pub_name AS pub_name, -f.pub_ordinal AS pub_ordinal, f.key_guid '
     'FROM %s f JOIN %s m ON f.ref_model_guid = m.key_guid '
     'WHERE f.pub_ordinal < 0 ORDER BY 1 FOR JSON PATH'
-  ) % (_kt('contracts_modules_models_fields'), _kt('contracts_modules_models')),
+  ) % (_kt('modules_models_fields'), _kt('modules_models')),
 }
 
 
@@ -285,7 +285,7 @@ async def _check_parked_ordinals(conn, table: str) -> None:
       'the migration that dropped them must declare them:\n%s' % (table, len(rows), '\n'.join(lines)))
 
 async def _load_type_lookup(conn) -> tuple[dict[str, str], dict[str, str]]:
-  """Reads contracts_primitives_types and returns two lookups:
+  """Reads primitives_types and returns two lookups:
      1. {pub_mssql_sys_type: pub_name} — direct sys.types -> contracts mapping
      2. {pub_name: key_guid}
   Types whose pub_mssql_sys_type is NULL are reached only through
@@ -293,7 +293,7 @@ async def _load_type_lookup(conn) -> tuple[dict[str, str], dict[str, str]]:
   """
   rows = await _query_json(
     conn,
-    f"SELECT pub_name, pub_mssql_sys_type, key_guid FROM {_kt('contracts_primitives_types')} FOR JSON PATH, INCLUDE_NULL_VALUES"
+    f"SELECT pub_name, pub_mssql_sys_type, key_guid FROM {_kt('primitives_types')} FOR JSON PATH, INCLUDE_NULL_VALUES"
   )
   base_to_name: dict[str, str] = {}
   name_to_guid: dict[str, str] = {}
@@ -307,7 +307,7 @@ async def _load_type_lookup(conn) -> tuple[dict[str, str], dict[str, str]]:
 def _resolve_type_name(base_to_name: dict[str, str], sys_type: str,
                        max_length: int | None, precision: int | None,
                        scale: int | None, is_identity: bool) -> str:
-  """Resolves a sys.columns type description to a contracts_primitives_types
+  """Resolves a sys.columns type description to a primitives_types
   pub_name. Handles the cases that aren't 1:1 lookups: identity, decimal
   precision/scale variants, and nvarchar(MAX) -> TEXT."""
   st = sys_type.lower()
@@ -327,7 +327,7 @@ def _resolve_type_name(base_to_name: dict[str, str], sys_type: str,
     return 'BINARY'
   if st in base_to_name:
     return base_to_name[st]
-  raise ValueError('unmapped sys_type: %s (no contracts_primitives_types row with matching pub_mssql_type)' % sys_type)
+  raise ValueError('unmapped sys_type: %s (no primitives_types row with matching pub_mssql_type)' % sys_type)
 
 
 # Columns the install pipeline sets itself: ownership is injected into every
@@ -340,14 +340,14 @@ PIPELINE_COLUMNS = ('ref_package_guid', 'pub_is_sealed', 'pub_last_version')
 # The tables populate derives from the live schema and the live code. The
 # installer never embeds their rows: the DDL it emits IS the schema source,
 # the package files carry the module rows, and populate regenerates both.
-REFLECTED_TABLES = ('contracts_db_tables', 'contracts_db_columns', 'contracts_db_indexes',
-                    'contracts_db_index_columns', 'contracts_db_constraints', 'contracts_db_constraint_columns',
-                    'contracts_modules', 'contracts_modules_models', 'contracts_modules_models_fields',
-                    'contracts_modules_functions', 'contracts_modules_dependencies')
+REFLECTED_TABLES = ('db_tables', 'db_columns', 'db_indexes',
+                    'db_indexes_columns', 'db_constraints', 'db_constraints_columns',
+                    'modules', 'modules_models', 'modules_models_fields',
+                    'modules_functions', 'modules_dependencies')
 
 
 def _excluded_from_seed(column_name: str) -> bool:
-  """Seed-projection rule for contracts_db_columns.pub_exclude_element:
+  """Seed-projection rule for db_columns.pub_exclude_element:
   priv_* timestamps come from column DEFAULT at MERGE time and the
   PIPELINE_COLUMNS are set by the install pipeline, so none is seed data.
   make_package and make_installer read the flag; populate sets it."""
@@ -360,7 +360,7 @@ def _seed_order(tables: list[str], edges: list[tuple[str, str]]) -> dict[str, in
   table it references, ties by schema.name. Self-references are ignored; a
   cycle between distinct tables has no valid install order and fails loud.
   Never stored, so it cannot go stale when a foreign key changes; it is not
-  contracts_db_tables.pub_seed_element, the installer's authored seed set."""
+  db_tables.pub_seed_element, the installer's authored seed set."""
   deps: dict[str, set[str]] = {t: set() for t in tables}
   for child, parent in edges:
     if child != parent:
@@ -413,10 +413,10 @@ async def _populate_tables(conn) -> dict[str, str]:
   taken_aliases: set[str] = set()
   for r in rows:
     natural = '%s.%s' % (r['pub_schema'], r['pub_name'])
-    g = _guid('contracts_db_tables', natural)
+    g = _guid('db_tables', natural)
     alias = _generate_alias(r['pub_name'], taken_aliases)
     taken_aliases.add(alias)
-    await _merge(conn, 'contracts_db_tables', 'key_guid', {
+    await _merge(conn, 'db_tables', 'key_guid', {
       'key_guid': g,
       'ref_package_guid': KERNEL_GUID,
       'pub_name': r['pub_name'],
@@ -462,18 +462,18 @@ async def _populate_columns(conn, table_guids: dict[str, str],
   # migration authored on an existing row is kept (a column that is no seed
   # data by decision, not by name, e.g. a sequence position).
   declared_rows = await _query_json(
-    conn, 'SELECT [key_guid], [ref_table_guid], [pub_ordinal], [pub_exclude_element] FROM %s FOR JSON PATH' % _kt('contracts_db_columns'))
+    conn, 'SELECT [key_guid], [ref_table_guid], [pub_ordinal], [pub_exclude_element] FROM %s FOR JSON PATH' % _kt('db_columns'))
   declared = {d['key_guid'].upper(): abs(d['pub_ordinal']) for d in declared_rows}
   declared_tables = {d['ref_table_guid'].upper() for d in declared_rows}
   excluded = {d['key_guid'].upper() for d in declared_rows if d['pub_exclude_element']}
   undeclared: list[str] = []
-  await _park_ordinals(conn, 'contracts_db_columns')
+  await _park_ordinals(conn, 'db_columns')
   for r in rows:
     table_natural = '%s.%s' % (r['pub_schema'], r['pub_table'])
     table_guid = table_guids.get(table_natural)
     if not table_guid:
       continue
-    column_guid = _guid('contracts_db_columns', '%s.%s' % (table_natural, r['pub_name']))
+    column_guid = _guid('db_columns', '%s.%s' % (table_natural, r['pub_name']))
     if column_guid in declared:
       ordinal = declared[column_guid]
     elif table_guid.upper() in declared_tables:
@@ -492,13 +492,13 @@ async def _populate_columns(conn, table_guids: dict[str, str],
     elif st in ('varchar', 'char', 'varbinary', 'binary') and r['sys_max_length'] != -1:
       max_length = r['sys_max_length']
     column_natural = '%s.%s.%s' % (r['pub_schema'], r['pub_table'], r['pub_name'])
-    g = _guid('contracts_db_columns', column_natural)
+    g = _guid('db_columns', column_natural)
     default_value = r['pub_default_value']
     if default_value and default_value.startswith('(') and default_value.endswith(')'):
       default_value = default_value[1:-1]
       if default_value.startswith('(') and default_value.endswith(')'):
         default_value = default_value[1:-1]
-    await _merge(conn, 'contracts_db_columns', 'key_guid', {
+    await _merge(conn, 'db_columns', 'key_guid', {
       'key_guid': g,
       'ref_table_guid': table_guid,
       'ref_type_guid': type_guid,
@@ -513,10 +513,10 @@ async def _populate_columns(conn, table_guids: dict[str, str],
     guids[column_natural] = g
   if undeclared:
     raise RuntimeError(
-      'contracts_db_columns: %d physical column(s) have no declaration on a declared table; '
+      'db_columns: %d physical column(s) have no declaration on a declared table; '
       'the migration that added them must declare their ordinal:\n%s'
       % (len(undeclared), '\n'.join('    ' + u for u in undeclared)))
-  await _check_parked_ordinals(conn, 'contracts_db_columns')
+  await _check_parked_ordinals(conn, 'db_columns')
   print('  columns: %d' % len(guids))
   return guids
 
@@ -545,8 +545,8 @@ async def _populate_indexes(conn, table_guids: dict[str, str]) -> dict[str, str]
     if not table_guid:
       continue
     natural = '%s.%s.%s' % (r['pub_schema'], r['pub_table'], r['pub_name'])
-    g = _guid('contracts_db_indexes', natural)
-    await _merge(conn, 'contracts_db_indexes', 'key_guid', {
+    g = _guid('db_indexes', natural)
+    await _merge(conn, 'db_indexes', 'key_guid', {
       'key_guid': g,
       'ref_table_guid': table_guid,
       'ref_package_guid': KERNEL_GUID,
@@ -586,8 +586,8 @@ async def _populate_index_columns(conn, index_guids: dict[str, str], column_guid
     column_guid = column_guids.get(column_natural)
     if not (index_guid and column_guid):
       continue
-    g = _guid('contracts_db_index_columns', '%s.%s' % (index_natural, r['pub_column']))
-    await _merge(conn, 'contracts_db_index_columns', 'key_guid', {
+    g = _guid('db_indexes_columns', '%s.%s' % (index_natural, r['pub_column']))
+    await _merge(conn, 'db_indexes_columns', 'key_guid', {
       'key_guid': g,
       'ref_index_guid': index_guid,
       'ref_column_guid': column_guid,
@@ -603,8 +603,8 @@ async def _populate_constraints(conn, table_guids: dict[str, str]) -> dict[str, 
   enum_rows = await _query_json(
     conn,
     f"""SELECT e.pub_name, e.key_guid
-       FROM {_kt('contracts_primitives_enums')} e
-       JOIN {_kt('contracts_primitives_enum_types')} et ON e.ref_enum_type_guid = et.key_guid
+       FROM {_kt('primitives_enums')} e
+       JOIN {_kt('primitives_enums_types')} et ON e.ref_enum_type_guid = et.key_guid
        WHERE et.pub_name = 'constraint_kind'
        FOR JSON PATH"""
   )
@@ -650,8 +650,8 @@ async def _populate_constraints(conn, table_guids: dict[str, str]) -> dict[str, 
       ref_natural = '%s.%s' % (r['ref_schema'], r['ref_table_name'])
       ref_table_guid = table_guids.get(ref_natural)
     natural = '%s.%s.%s' % (r['pub_schema'], r['pub_table'], r['pub_name'])
-    g = _guid('contracts_db_constraints', natural)
-    await _merge(conn, 'contracts_db_constraints', 'key_guid', {
+    g = _guid('db_constraints', natural)
+    await _merge(conn, 'db_constraints', 'key_guid', {
       'key_guid': g,
       'ref_table_guid': table_guid,
       'ref_kind_enum_guid': kind_guid,
@@ -705,7 +705,7 @@ async def _populate_constraint_columns(conn, constraint_guids: dict[str, str], c
        FOR JSON PATH"""
   )
   count = 0
-  await _park_ordinals(conn, 'contracts_db_constraint_columns')
+  await _park_ordinals(conn, 'db_constraints_columns')
   for r in pk_uq_rows:
     constraint_natural = '%s.%s.%s' % (r['pub_schema'], r['pub_table'], r['pub_constraint'])
     column_natural = '%s.%s.%s' % (r['pub_schema'], r['pub_table'], r['pub_column'])
@@ -713,9 +713,9 @@ async def _populate_constraint_columns(conn, constraint_guids: dict[str, str], c
     column_guid = column_guids.get(column_natural)
     if not (constraint_guid and column_guid):
       continue
-    g = _guid('contracts_db_constraint_columns',
+    g = _guid('db_constraints_columns',
               '%s.%s' % (constraint_natural, r['pub_column']))
-    await _merge(conn, 'contracts_db_constraint_columns', 'key_guid', {
+    await _merge(conn, 'db_constraints_columns', 'key_guid', {
       'key_guid': g,
       'ref_constraint_guid': constraint_guid,
       'ref_column_guid': column_guid,
@@ -733,9 +733,9 @@ async def _populate_constraint_columns(conn, constraint_guids: dict[str, str], c
     ref_column_guid = column_guids.get(ref_column_natural)
     if not (constraint_guid and column_guid and ref_column_guid):
       continue
-    g = _guid('contracts_db_constraint_columns',
+    g = _guid('db_constraints_columns',
               '%s.%s' % (constraint_natural, r['pub_column']))
-    await _merge(conn, 'contracts_db_constraint_columns', 'key_guid', {
+    await _merge(conn, 'db_constraints_columns', 'key_guid', {
       'key_guid': g,
       'ref_constraint_guid': constraint_guid,
       'ref_column_guid': column_guid,
@@ -744,13 +744,13 @@ async def _populate_constraint_columns(conn, constraint_guids: dict[str, str], c
       'pub_ordinal': r['pub_ordinal'],
     })
     count += 1
-  await _check_parked_ordinals(conn, 'contracts_db_constraint_columns')
+  await _check_parked_ordinals(conn, 'db_constraints_columns')
   print('  constraint_columns: %d' % count)
   return count
 
 
 async def populate(conn) -> None:
-  print('Populating contracts_db_* and contracts_modules_*...')
+  print('Populating db_* and modules_*...')
   base_to_name, name_to_guid = await _load_type_lookup(conn)
   table_guids = await _populate_tables(conn)
   column_guids = await _populate_columns(conn, table_guids, base_to_name, name_to_guid)
@@ -796,8 +796,8 @@ async def _populate_procedures(conn) -> int:
     if r['sys_is_tool_support']:
       print('  skipped %s: microsoft_database_tools_support' % natural)
       continue
-    await _merge(conn, 'contracts_db_procedures', 'key_guid', {
-      'key_guid': _guid('contracts_db_procedures', natural),
+    await _merge(conn, 'db_procedures', 'key_guid', {
+      'key_guid': _guid('db_procedures', natural),
       'ref_package_guid': CORE_GUID,
       'pub_schema': r['pub_schema'],
       'pub_name': r['pub_name'],
@@ -813,7 +813,7 @@ async def _populate_procedures(conn) -> int:
 # =============================================================================
 #
 # Reflects server/kernel and server/core by AST (no import) into the
-# contracts_modules_* cluster: every class that descends from BaseModule,
+# modules_* cluster: every class that descends from BaseModule,
 # BaseProvider or BaseWorker, the abstract bases and the composed providers
 # (*Provider classes that stand alone) included, plus the kernel SERVICES:
 # the files at the server root and main.py (LifecycleManager, ModuleManager,
@@ -941,8 +941,8 @@ class _ModuleGraph:
       name = '_'.join(f.name for f in fields) + '_input'
     else:
       f = fields[0]
-      name = (f.slot.target.lower() + ('_item' if f.slot.kind == 'model' else '')
-              + ('_nullable' if f.slot.nullable else '') + ('_items' if f.slot.collection else '') + '_output')
+      name = (f.slot.target.lower()
+              + ('_nullable' if f.slot.nullable else '') + ('_elements' if f.slot.collection else '') + '_output')
     return self.add_model(name, owner, fields)
 
   def ancestors(self, name: str) -> list[str]:
@@ -991,7 +991,7 @@ def _is_single_module_component(graph: _ModuleGraph, name: str) -> bool:
 
 
 # Component derivation (Aaron 2026-11-03: "there is no specific terminology mapping for a module name, but since this is
-# the only current implementation the rule is sufficient"). Components are hand-authored rows in contracts_components;
+# the only current implementation the rule is sufficient"). Components are hand-authored rows in components;
 # this rule only names which row a module belongs to, and populate refuses a module whose component has no row.
 #   server root, main.py, the root bases in server/kernel/__init__.py  -> Server (the tier beside the packages)
 #   <x>_(maintenance|management)_module.py                              -> <X>Maintenance  (the privileged composition)
@@ -1039,7 +1039,7 @@ def _classify_edges(graph: _ModuleGraph) -> list[str]:
 
 def _component_edges(graph: _ModuleGraph) -> set[tuple[str, str, str]]:
   """The component-level dependencies DERIVED from the module edges: (component, dependency, kind), REQUIRES or EXTENDS,
-  INHERITS excluded (a base class is a contract, not a dependency). The rows in contracts_components_dependencies are
+  INHERITS excluded (a base class is a contract, not a dependency). The rows in components_dependencies are
   hand-authored; populate reports any difference (the risk edge Aaron accepted 2026-11-03)."""
   out = set()
   for (m, d, kind) in graph.edges:
@@ -1128,14 +1128,14 @@ def _signature(graph: _ModuleGraph, cls_name: str, fn, owner: str) -> tuple[str,
   else:
     if ret.note:
       notes.append('return: %s' % ast.unparse(fn.returns))
-    field_name = 'items' if ret.collection else ('item' if ret.kind == 'model' else 'value')
+    field_name = 'elements' if ret.collection else 'element'
     output_model = graph.model_for([_Field(field_name, ret)], 'output', owner)
   return input_model, output_model, ('DEFECT untyped: ' + '; '.join(notes)) if notes else None
 
 
 def _register_record_models(graph: _ModuleGraph) -> None:
   """A Pydantic model class in a module file is a record model: a row in
-  contracts_modules_models with one field per annotated attribute, named
+  modules_models with one field per annotated attribute, named
   pascal_to_snake(class). Names register first so a model may reference a
   model defined later; the classes leave the module family afterwards."""
   records = [n for n in graph.order if _RECORD_MODEL_BASE in graph.classes[n]['bases']]
@@ -1213,8 +1213,8 @@ async def _enum_lookup(conn, enum_type: str) -> dict[str, str]:
   rows = await _query_json(
     conn,
     f"""SELECT e.pub_name, e.key_guid
-       FROM {_kt('contracts_primitives_enums')} e
-       JOIN {_kt('contracts_primitives_enum_types')} et ON e.ref_enum_type_guid = et.key_guid
+       FROM {_kt('primitives_enums')} e
+       JOIN {_kt('primitives_enums_types')} et ON e.ref_enum_type_guid = et.key_guid
        WHERE et.pub_name = ?
        FOR JSON PATH""",
     (enum_type,)
@@ -1227,18 +1227,18 @@ async def _populate_modules(conn, name_to_guid: dict[str, str]) -> None:
   graph = _reflect_modules(root)
   roles = await _enum_lookup(conn, 'module_role')
   kinds = await _enum_lookup(conn, 'module_dependency_kind')
-  module_guids = {n: _guid('contracts_modules', n) for n in graph.order}
-  model_guids = {n: _guid('contracts_modules_models', n) for n in graph.models}
+  module_guids = {n: _guid('modules', n) for n in graph.order}
+  model_guids = {n: _guid('modules_models', n) for n in graph.models}
   # Components are hand-authored rows; a module whose component has no row is refused (whitelist).
-  component_rows = await _query_json(conn, 'SELECT [key_guid], [pub_name] FROM %s FOR JSON PATH' % _kt('contracts_components'))
+  component_rows = await _query_json(conn, 'SELECT [key_guid], [pub_name] FROM %s FOR JSON PATH' % _kt('components'))
   component_guids = {r['pub_name']: r['key_guid'].upper() for r in component_rows}
   missing = sorted({_component_of(graph, n) for n in graph.order} - set(component_guids))
   if missing:
-    raise RuntimeError('contracts_components: no row for component(s) %s; the migration must declare them' % ', '.join(missing))
+    raise RuntimeError('components: no row for component(s) %s; the migration must declare them' % ', '.join(missing))
   for name in graph.order:
     info = graph.classes[name]
     role = _module_role(graph, name)
-    await _merge(conn, 'contracts_modules', 'key_guid', {
+    await _merge(conn, 'modules', 'key_guid', {
       'key_guid': module_guids[name],
       'ref_component_guid': component_guids[_component_of(graph, name)],
       'ref_role_enum_guid': roles[role] if role else None,
@@ -1249,7 +1249,7 @@ async def _populate_modules(conn, name_to_guid: dict[str, str]) -> None:
     })
   print('  modules: %d' % len(graph.order))
   for name, m in graph.models.items():
-    await _merge(conn, 'contracts_modules_models', 'key_guid', {
+    await _merge(conn, 'modules_models', 'key_guid', {
       'key_guid': model_guids[name],
       'ref_package_guid': m['owner'],
       'pub_name': name,
@@ -1257,11 +1257,11 @@ async def _populate_modules(conn, name_to_guid: dict[str, str]) -> None:
     })
   print('  module models: %d' % len(graph.models))
   count = 0
-  await _park_ordinals(conn, 'contracts_modules_models_fields')
+  await _park_ordinals(conn, 'modules_models_fields')
   for name, m in graph.models.items():
     for ordinal, f in enumerate(m['fields'], 1):
-      await _merge(conn, 'contracts_modules_models_fields', 'key_guid', {
-        'key_guid': _guid('contracts_modules_models_fields', '%s.%s' % (name, f.name)),
+      await _merge(conn, 'modules_models_fields', 'key_guid', {
+        'key_guid': _guid('modules_models_fields', '%s.%s' % (name, f.name)),
         'ref_model_guid': model_guids[name],
         'ref_type_guid': name_to_guid[f.slot.target] if f.slot.kind == 'type' else None,
         'ref_type_model_guid': model_guids[f.slot.target] if f.slot.kind == 'model' else None,
@@ -1274,11 +1274,11 @@ async def _populate_modules(conn, name_to_guid: dict[str, str]) -> None:
         'pub_max_length': None,
       })
       count += 1
-  await _check_parked_ordinals(conn, 'contracts_modules_models_fields')
+  await _check_parked_ordinals(conn, 'modules_models_fields')
   print('  module model fields: %d' % count)
   for f in graph.functions:
-    await _merge(conn, 'contracts_modules_functions', 'key_guid', {
-      'key_guid': _guid('contracts_modules_functions', '%s.%s' % (f['module'], f['name'])),
+    await _merge(conn, 'modules_functions', 'key_guid', {
+      'key_guid': _guid('modules_functions', '%s.%s' % (f['module'], f['name'])),
       'ref_module_guid': module_guids[f['module']],
       'ref_input_model_guid': model_guids[f['input']],
       'ref_output_model_guid': model_guids[f['output']],
@@ -1289,8 +1289,8 @@ async def _populate_modules(conn, name_to_guid: dict[str, str]) -> None:
     })
   print('  module functions: %d' % len(graph.functions))
   for (m, d, kind) in sorted(graph.edges):
-    await _merge(conn, 'contracts_modules_dependencies', 'key_guid', {
-      'key_guid': _guid('contracts_modules_dependencies', '%s.%s' % (m, d)),
+    await _merge(conn, 'modules_dependencies', 'key_guid', {
+      'key_guid': _guid('modules_dependencies', '%s.%s' % (m, d)),
       'ref_module_guid': module_guids[m],
       'ref_dependency_guid': module_guids[d],
       'ref_kind_enum_guid': kinds[kind],
@@ -1305,7 +1305,7 @@ async def _populate_modules(conn, name_to_guid: dict[str, str]) -> None:
     'SELECT c.[pub_name] AS [component], d.[pub_name] AS [dependency], k.[pub_name] AS [kind] FROM %s cd '
     'JOIN %s c ON cd.[ref_component_guid] = c.[key_guid] JOIN %s d ON cd.[ref_dependency_guid] = d.[key_guid] '
     'JOIN %s k ON cd.[ref_kind_enum_guid] = k.[key_guid] FOR JSON PATH'
-    % (_kt('contracts_components_dependencies'), _kt('contracts_components'), _kt('contracts_components'), _kt('contracts_primitives_enums')))
+    % (_kt('components_dependencies'), _kt('components'), _kt('components'), _kt('primitives_enums')))
   declared = {(r['component'], r['dependency'], r['kind']) for r in declared_rows}
   derived = _component_edges(graph)
   for e in sorted(derived - declared):
@@ -1322,7 +1322,7 @@ async def _populate_modules(conn, name_to_guid: dict[str, str]) -> None:
 async def _read_table_projection(conn, table_name: str, package_guid: str | tuple[str, ...] | None = None) -> tuple[str, list[str], list[dict]]:
   """Reads a table's projected columns (filtering pub_exclude_element = 1)
   and returns (schema, column_names, rows). The projection is sourced from
-  contracts_db_columns, the same way make_package does it; this keeps
+  db_columns, the same way make_package does it; this keeps
   the installer's seed builders consistent with the install seed format.
 
   The projection always carries the PIPELINE_COLUMNS: the installer embeds
@@ -1332,11 +1332,11 @@ async def _read_table_projection(conn, table_name: str, package_guid: str | tupl
   Sort: key_guid (the clustered key), the same for every table."""
   table_row = await _query_json(
     conn,
-    f"SELECT key_guid, pub_schema FROM {_kt('contracts_db_tables')} WHERE pub_name = ? FOR JSON PATH",
+    f"SELECT key_guid, pub_schema FROM {_kt('db_tables')} WHERE pub_name = ? FOR JSON PATH",
     (table_name,)
   )
   if not table_row:
-    raise ValueError('table %s not found in contracts_db_tables' % table_name)
+    raise ValueError('table %s not found in db_tables' % table_name)
   table_guid = table_row[0]['key_guid']
   schema = table_row[0]['pub_schema']
 
@@ -1365,7 +1365,7 @@ async def _read_schema(conn) -> dict:
   tables = await _query_json(
     conn,
     f"""SELECT key_guid, ref_package_guid, pub_name, pub_schema, pub_alias
-       FROM {_kt('contracts_db_tables')}
+       FROM {_kt('db_tables')}
        ORDER BY pub_schema, pub_name
        FOR JSON PATH, INCLUDE_NULL_VALUES"""
   )
@@ -1375,23 +1375,23 @@ async def _read_schema(conn) -> dict:
               c.pub_is_nullable, c.pub_default_value, c.pub_max_length,
               t.pub_mssql_type, t.pub_default_length, t.pub_name AS type_name,
               t.pub_emits_length
-       FROM {_kt('contracts_db_columns')} c
-       JOIN {_kt('contracts_primitives_types')} t ON c.ref_type_guid = t.key_guid
+       FROM {_kt('db_columns')} c
+       JOIN {_kt('primitives_types')} t ON c.ref_type_guid = t.key_guid
        ORDER BY c.ref_table_guid, c.pub_ordinal
        FOR JSON PATH, INCLUDE_NULL_VALUES"""
   )
   indexes = await _query_json(
     conn,
     f"""SELECT key_guid, ref_table_guid, pub_name, pub_is_unique, pub_is_clustered
-       FROM {_kt('contracts_db_indexes')}
+       FROM {_kt('db_indexes')}
        ORDER BY ref_table_guid, pub_name
        FOR JSON PATH"""
   )
   index_columns = await _query_json(
     conn,
     f"""SELECT ic.ref_index_guid, ic.pub_ordinal, c.pub_name AS column_name
-       FROM {_kt('contracts_db_index_columns')} ic
-       JOIN {_kt('contracts_db_columns')} c ON ic.ref_column_guid = c.key_guid
+       FROM {_kt('db_indexes_columns')} ic
+       JOIN {_kt('db_columns')} c ON ic.ref_column_guid = c.key_guid
        ORDER BY ic.ref_index_guid, ic.pub_ordinal
        FOR JSON PATH"""
   )
@@ -1400,8 +1400,8 @@ async def _read_schema(conn) -> dict:
     f"""SELECT cn.key_guid, cn.ref_table_guid, cn.ref_referenced_table_guid,
               cn.pub_name, cn.pub_expression, cn.pub_is_clustered, cn.pub_delete_disposition,
               e.pub_name AS kind_name
-       FROM {_kt('contracts_db_constraints')} cn
-       JOIN {_kt('contracts_primitives_enums')} e ON cn.ref_kind_enum_guid = e.key_guid
+       FROM {_kt('db_constraints')} cn
+       JOIN {_kt('primitives_enums')} e ON cn.ref_kind_enum_guid = e.key_guid
        ORDER BY cn.ref_table_guid, e.pub_value, cn.pub_name
        FOR JSON PATH, INCLUDE_NULL_VALUES"""
   )
@@ -1410,16 +1410,16 @@ async def _read_schema(conn) -> dict:
     f"""SELECT cc.ref_constraint_guid, cc.pub_ordinal,
               c.pub_name AS column_name,
               rc.pub_name AS ref_column_name
-       FROM {_kt('contracts_db_constraint_columns')} cc
-       JOIN {_kt('contracts_db_columns')} c ON cc.ref_column_guid = c.key_guid
-       LEFT JOIN {_kt('contracts_db_columns')} rc ON cc.ref_referenced_column_guid = rc.key_guid
+       FROM {_kt('db_constraints_columns')} cc
+       JOIN {_kt('db_columns')} c ON cc.ref_column_guid = c.key_guid
+       LEFT JOIN {_kt('db_columns')} rc ON cc.ref_referenced_column_guid = rc.key_guid
        ORDER BY cc.ref_constraint_guid, cc.pub_ordinal
        FOR JSON PATH, INCLUDE_NULL_VALUES"""
   )
   procedures = await _query_json(
     conn,
     f"""SELECT key_guid, ref_package_guid, pub_schema, pub_name, pub_body_mssql
-       FROM {_kt('contracts_db_procedures')}
+       FROM {_kt('db_procedures')}
        ORDER BY pub_schema, pub_name
        FOR JSON PATH"""
   )
@@ -1500,7 +1500,7 @@ def _build_create_index(idx: dict, table: dict, idx_columns: list[dict]) -> str:
 
 
 # Maps constraint_disposition enum integer values to the SQL keyword
-# emitted in DDL. Mirrors the enum rows seeded in contracts_primitives_enums:
+# emitted in DDL. Mirrors the enum rows seeded in primitives_enums:
 #   0 NO_ACTION   -> no clause (engine default)
 #   1 CASCADE
 #   2 SET_NULL    -> 'SET NULL' (space, not underscore, in DDL)
@@ -1563,7 +1563,7 @@ def _build_table_seed(schema: str, table_name: str, columns: list[str], rows: li
   """Generic INSERT builder for any table. Takes the projection column list
   and the rows, emits an INSERT statement. Returns empty string for empty
   input. Column list and row values stay aligned because both come from
-  the same contracts_db_columns projection."""
+  the same db_columns projection."""
   if not rows:
     return ''
   col_list = ', '.join(columns)
@@ -1582,7 +1582,7 @@ async def make_installer(conn, prefix: str = 'installer') -> str:
   # (the type graph and the manifest / configuration tables), the rows the
   # kernel reads at boot before any package is installed, and the database
   # version. One rule picks those rows: every table flagged in
-  # contracts_db_tables.pub_seed_element (authored, never derived), ALL its
+  # db_tables.pub_seed_element (authored, never derived), ALL its
   # rows whoever owns them, ref_package_guid carried through, emitted in
   # the flag's ordinal order. Every other row belongs to a package file
   # (kernel, core, setup): the kernel's operations, models and module
@@ -1590,7 +1590,7 @@ async def make_installer(conn, prefix: str = 'installer') -> str:
   # materializes them, uninstall drops them) and carries its rows.
   seed_tables = await _read_seed_table_list(conn)
   if not seed_tables:
-    raise ValueError('no table in %s has pub_seed_element > 0; the installer would carry no seed rows' % _kt('contracts_db_tables'))
+    raise ValueError('no table in %s has pub_seed_element > 0; the installer would carry no seed rows' % _kt('db_tables'))
   seeds: list[tuple[str, str, list[str], list[dict]]] = []
   for t in seed_tables:
     seed_schema, seed_columns, seed_rows = await _read_table_projection(conn, t['pub_name'])
@@ -1619,7 +1619,7 @@ async def make_installer(conn, prefix: str = 'installer') -> str:
   table_by_guid = {t['key_guid']: t for t in schema['tables']}
 
   types_table = next(
-    (t for t in schema['tables'] if t['pub_name'] == 'contracts_primitives_types'),
+    (t for t in schema['tables'] if t['pub_name'] == 'primitives_types'),
     None,
   )
 
@@ -1751,7 +1751,7 @@ async def apply(conn, path: str) -> None:
 # <name>.json.gz. Fully data-driven: the export table list, the install
 # order, and the per-table column projections all come from the database.
 #
-# Export-set membership: dbo.service_package_tables, one row per table whose
+# Export-set membership: dbo.service_packages_tables, one row per table whose
 # rows are package data. Setup-owned, so the list ships in setup.json.gz and
 # lists itself. Runtime tables (hosts, the workflow queue and history,
 # sequence allocations) are deliberately absent: no package carries them.
@@ -1760,11 +1760,11 @@ async def apply(conn, path: str) -> None:
 # make time (_fk_edges, _seed_order), so a table loads after every table it
 # references. Never stored, so a new foreign key cannot leave it stale.
 #
-# contracts_db_tables.pub_seed_element is a different fact: the installer's
+# db_tables.pub_seed_element is a different fact: the installer's
 # seed set and emission order (make_installer), authored, not populated.
 #
 # Per-table projection: every column on the table except priv_* timestamps
-# and the PIPELINE_COLUMNS (contracts_db_columns.pub_exclude_element, which
+# and the PIPELINE_COLUMNS (db_columns.pub_exclude_element, which
 # populate sets by the _excluded_from_seed rule). All are install-pipeline
 # concerns, not seed-data concerns — timestamps come from column DEFAULT at
 # MERGE time, ownership and the sealed flag are set by the install pipeline.
@@ -1783,7 +1783,7 @@ async def _read_seed_table_list(conn) -> list[dict]:
   return await _query_json(
     conn,
     f"""SELECT key_guid, pub_name, pub_schema, pub_seed_element
-       FROM {_kt('contracts_db_tables')}
+       FROM {_kt('db_tables')}
        WHERE pub_seed_element > 0
        ORDER BY pub_seed_element
        FOR JSON PATH"""
@@ -1800,7 +1800,7 @@ async def _read_seed_column_projection(conn, table_guid: str,
   rows = await _query_json(
     conn,
     f"""SELECT pub_name, pub_exclude_element
-       FROM {_kt('contracts_db_columns')}
+       FROM {_kt('db_columns')}
        WHERE ref_table_guid = ?
        ORDER BY pub_ordinal
        FOR JSON PATH""",
@@ -1810,18 +1810,18 @@ async def _read_seed_column_projection(conn, table_guid: str,
 
 
 async def _read_package_table_list(conn) -> list[dict]:
-  """Returns the package export set (dbo.service_package_tables) in install
+  """Returns the package export set (dbo.service_packages_tables) in install
   order: FK dependency depth over the live sys.foreign_keys among the set's
   own tables, see _seed_order."""
   tables = await _query_json(
     conn,
-    f"""SELECT [cdt].[key_guid], [cdt].[pub_name], [cdt].[pub_schema]
-       FROM {_qt(MANIFEST_SCHEMA, 'service_package_tables')} AS [spt]
-       JOIN {_kt('contracts_db_tables')} AS [cdt] ON [cdt].[key_guid] = [spt].[ref_table_guid]
+    f"""SELECT [dt].[key_guid], [dt].[pub_name], [dt].[pub_schema]
+       FROM {_qt(MANIFEST_SCHEMA, 'service_packages_tables')} AS [spt]
+       JOIN {_kt('db_tables')} AS [dt] ON [dt].[key_guid] = [spt].[ref_table_guid]
        FOR JSON PATH"""
   )
   if not tables:
-    raise ValueError('%s is empty; no table is package data' % _qt(MANIFEST_SCHEMA, 'service_package_tables'))
+    raise ValueError('%s is empty; no table is package data' % _qt(MANIFEST_SCHEMA, 'service_packages_tables'))
   by_name = {'%s.%s' % (t['pub_schema'], t['pub_name']): t for t in tables}
   order = _seed_order(list(by_name), [e for e in await _fk_edges(conn) if e[0] in by_name and e[1] in by_name])
   return [by_name[n] for n in sorted(order, key=order.get)]
@@ -1883,7 +1883,7 @@ def _requirements_text(libraries: list[dict], hashes: list[dict]) -> tuple[str, 
   by_library: dict[str, list[dict]] = {}
   for h in sorted(hashes, key=lambda h: h['pub_artifact']):
     by_library.setdefault(h['ref_library_guid'], []).append(h)
-  header = '# Generated by make requirements from [etg].[contracts_primitives_libraries]; edit the rows, not this file.'
+  header = '# Generated by make requirements from [etg].[primitives_libraries]; edit the rows, not this file.'
   runtime, dev = [header], [header]
   for lib in sorted(libraries, key=lambda lib: lib['pub_name'].lower()):
     line = '%s==%s' % (lib['pub_name'], lib['pub_version'])
@@ -1901,19 +1901,19 @@ def _requirements_text(libraries: list[dict], hashes: list[dict]) -> tuple[str, 
 
 async def make_requirements(conn) -> None:
   """Write requirements.txt and requirements-dev.txt at the repo root from
-  [etg].[contracts_primitives_libraries] and its _hashes rows."""
+  [etg].[primitives_libraries] and its _hashes rows."""
   libraries = await _query_json(
     conn,
-    f"""SELECT cpl.key_guid, cpl.pub_name, cpl.pub_version, cpl.pub_is_dev_library
-       FROM {_kt('contracts_primitives_libraries')} cpl
-       ORDER BY cpl.pub_name
+    f"""SELECT pl.key_guid, pl.pub_name, pl.pub_version, pl.pub_is_dev_library
+       FROM {_kt('primitives_libraries')} pl
+       ORDER BY pl.pub_name
        FOR JSON PATH"""
   )
   hashes = await _query_json(
     conn,
-    f"""SELECT cplh.ref_library_guid, cplh.pub_artifact, cplh.pub_algorithm, cplh.pub_hash
-       FROM {_kt('contracts_primitives_libraries_hashes')} cplh
-       ORDER BY cplh.pub_artifact
+    f"""SELECT plh.ref_library_guid, plh.pub_artifact, plh.pub_algorithm, plh.pub_hash
+       FROM {_kt('primitives_libraries_hashes')} plh
+       ORDER BY plh.pub_artifact
        FOR JSON PATH"""
   )
   runtime, dev = _requirements_text(libraries, hashes)
@@ -1941,8 +1941,8 @@ async def make_requirements(conn) -> None:
 #     "package": "<name>",
 #     "version": "<semver>",
 #     "rows": [
-#       {"schema": "etg", "table": "contracts_db_tables",  "data": {...}},
-#       {"schema": "etg", "table": "contracts_db_columns", "data": {...}},
+#       {"schema": "etg", "table": "db_tables",  "data": {...}},
+#       {"schema": "etg", "table": "db_columns", "data": {...}},
 #       {"schema": "dbo", "table": "<arbitrary>",          "data": {...}},
 #       ...
 #     ]
@@ -1959,7 +1959,7 @@ async def make_requirements(conn) -> None:
 #                        data for existing tables), auto-injecting
 #                        ref_package_guid into every row whose target table
 #                        has that column
-#   3. materialize     — diff contracts_db_tables vs sys.tables; for each
+#   3. materialize     — diff db_tables vs sys.tables; for each
 #                        declared-but-missing table, generate and run DDL
 #                        (CREATE TABLE + indexes + PK/UNIQUE/CHECK + FKs)
 #   4. seed_data       — MERGE the rows deferred from phase 2 (data for
@@ -2018,13 +2018,13 @@ async def _existing_table_names(conn) -> set[str]:
 
 
 async def _materialize(conn) -> None:
-  """Phase 2. Read contracts_db_*, find tables declared but not in sys.tables,
+  """Phase 2. Read db_*, find tables declared but not in sys.tables,
   generate and execute DDL for them. Reuses the same builders make_installer uses, so
   output is identical to what make_installer would emit for those tables."""
   schema = await _read_schema(conn)
   existing = await _existing_table_names(conn)
 
-  # Filter to tables declared in contracts_db_tables that aren't physical yet
+  # Filter to tables declared in db_tables that aren't physical yet
   missing = [
     t for t in schema['tables']
     if '%s.%s' % (t['pub_schema'], t['pub_name']) not in existing
@@ -2346,9 +2346,9 @@ async def list_packages(conn) -> None:
 # =============================================================================
 #
 # Reverses install. Removes:
-#   1. Drop physical tables owned by the package (rows in contracts_db_tables
+#   1. Drop physical tables owned by the package (rows in db_tables
 #      with matching pkg_guid). Their data rows go with the table.
-#   2. ext_ columns: contracts_db_columns rows owned by pkg whose parent
+#   2. ext_ columns: db_columns rows owned by pkg whose parent
 #      table is NOT owned by the package — emit ALTER TABLE ... DROP COLUMN
 #      after dropping any indexes/FKs that reference the column.
 #   3. DELETE the manifest row. Every kernel table with ref_package_guid has
@@ -2379,7 +2379,7 @@ async def _scan_owned_rows(conn, pkg_guid: str) -> dict:
      {
        'data_tables': [{'schema', 'name', 'guid', 'count', 'physical'}, ...],
        'ext_columns': [{'schema', 'table', 'column', 'column_guid'}, ...],
-       'pkg_table_counts': {'contracts_db_columns': N, ...},
+       'pkg_table_counts': {'db_columns': N, ...},
      }
 
   pkg_table_counts is a UI summary only: every package-aware kernel table
@@ -2394,7 +2394,7 @@ async def _scan_owned_rows(conn, pkg_guid: str) -> dict:
   existing_procedures = await _existing_procedure_names(conn)
   for p in await _query_json(
     conn,
-    f"SELECT key_guid, pub_schema, pub_name FROM {_kt('contracts_db_procedures')} WHERE ref_package_guid = ? FOR JSON PATH",
+    f"SELECT key_guid, pub_schema, pub_name FROM {_kt('db_procedures')} WHERE ref_package_guid = ? FOR JSON PATH",
     (pkg_guid,)
   ):
     result['procedures'].append({
@@ -2407,7 +2407,7 @@ async def _scan_owned_rows(conn, pkg_guid: str) -> dict:
   # Tables owned by the package
   owned_tables = await _query_json(
     conn,
-    f"SELECT key_guid, pub_schema, pub_name FROM {_kt('contracts_db_tables')} WHERE ref_package_guid = ? FOR JSON PATH",
+    f"SELECT key_guid, pub_schema, pub_name FROM {_kt('db_tables')} WHERE ref_package_guid = ? FOR JSON PATH",
     (pkg_guid,)
   )
   owned_table_guids = {t['key_guid'].upper() for t in owned_tables}
@@ -2435,13 +2435,13 @@ async def _scan_owned_rows(conn, pkg_guid: str) -> dict:
       'physical': bool(exists),
     })
 
-  # ext_ columns: contracts_db_columns rows owned by pkg but parent table isn't owned
+  # ext_ columns: db_columns rows owned by pkg but parent table isn't owned
   ext_rows = await _query_json(
     conn,
     f"""SELECT c.key_guid, c.pub_name AS column_name, c.ref_table_guid,
               t.pub_schema, t.pub_name AS table_name
-       FROM {_kt('contracts_db_columns')} c
-       JOIN {_kt('contracts_db_tables')} t ON c.ref_table_guid = t.key_guid
+       FROM {_kt('db_columns')} c
+       JOIN {_kt('db_tables')} t ON c.ref_table_guid = t.key_guid
        WHERE c.ref_package_guid = ?
        FOR JSON PATH""",
     (pkg_guid,)
@@ -2655,12 +2655,12 @@ async def init_admin(conn) -> None:
   record = await asyncio.to_thread(credential.authenticate, scopes=['User.Read'])
   subject = str(uuid.UUID(record.home_account_id.split('.')[0])).upper()
   print('Signed in as %s' % record.username)
-  provider_guid = _guid('contracts_primitives_enums', 'identity_provider.MICROSOFT')
+  provider_guid = _guid('primitives_enums', 'identity_provider.MICROSOFT')
   existing = await _query_json(
     conn,
-    f"""SELECT [sui].[key_guid]
-       FROM {_qt(MANIFEST_SCHEMA, 'system_user_identities')} AS [sui]
-       WHERE [sui].[ref_provider_enum_guid] = ? AND [sui].[pub_subject] = ?
+    f"""SELECT [sai].[key_guid]
+       FROM {_qt(MANIFEST_SCHEMA, 'system_accounts_identities')} AS [sai]
+       WHERE [sai].[ref_provider_enum_guid] = ? AND [sai].[pub_subject] = ?
        FOR JSON PATH""",
     (provider_guid, subject)
   )
@@ -2680,36 +2680,36 @@ async def init_admin(conn) -> None:
   try:
     await _execute(
       conn,
-      f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_users')} ([key_guid], [ref_package_guid], [ref_kind_enum_guid], [pub_email], [pub_display], [pub_is_enabled])
+      f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_accounts_users')} ([key_guid], [ref_package_guid], [ref_kind_enum_guid], [pub_email], [pub_display], [pub_is_enabled])
          VALUES (?, NULL, ?, ?, ?, 1)""",
-      (user_guid, _guid('contracts_primitives_enums', 'account_kind.INTERACTIVE'), record.username, record.username)
+      (user_guid, _guid('primitives_enums', 'account_kind.INTERACTIVE'), record.username, record.username)
     )
     await _execute(
       conn,
-      f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_user_identities')} ([key_guid], [ref_package_guid], [ref_user_guid], [ref_provider_enum_guid], [pub_subject], [pub_tenant])
+      f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_accounts_identities')} ([key_guid], [ref_package_guid], [ref_user_guid], [ref_provider_enum_guid], [pub_subject], [pub_tenant])
          VALUES (?, NULL, ?, ?, ?, ?)""",
-      (_guid('system_user_identities', 'MICROSOFT.%s' % subject), user_guid, provider_guid, subject, record.tenant_id)
+      (_guid('system_accounts_identities', 'MICROSOFT.%s' % subject), user_guid, provider_guid, subject, record.tenant_id)
     )
     await _execute(
       conn,
-      f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_user_roles')} ([key_guid], [ref_package_guid], [ref_user_guid], [ref_role_guid], [ref_granted_context_guid], [pub_granted_on])
+      f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_accounts_roles')} ([key_guid], [ref_package_guid], [ref_user_guid], [ref_role_guid], [ref_granted_context_guid], [pub_granted_on])
          VALUES (?, NULL, ?, ?, ?, SYSDATETIMEOFFSET())""",
-      (_guid('system_user_roles', '%s.ROLE_GLOBAL_ADMIN' % user_guid), user_guid,
+      (_guid('system_accounts_roles', '%s.ROLE_GLOBAL_ADMIN' % user_guid), user_guid,
        _guid('service_security_roles', 'ROLE_GLOBAL_ADMIN'), context_guid)
     )
     for e in entitlements:
       await _execute(
         conn,
-        f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_user_entitlements')} ([key_guid], [ref_package_guid], [ref_user_guid], [ref_entitlement_guid], [ref_granted_context_guid], [pub_granted_on])
+        f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_accounts_entitlements')} ([key_guid], [ref_package_guid], [ref_user_guid], [ref_entitlement_guid], [ref_granted_context_guid], [pub_granted_on])
            VALUES (?, NULL, ?, ?, ?, SYSDATETIMEOFFSET())""",
-        (_guid('system_user_entitlements', '%s.%s' % (user_guid, e['pub_name'])), user_guid, e['key_guid'], context_guid)
+        (_guid('system_accounts_entitlements', '%s.%s' % (user_guid, e['pub_name'])), user_guid, e['key_guid'], context_guid)
       )
     await _execute(conn, 'COMMIT TRANSACTION')
   except Exception:
     await _execute(conn, 'IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION')
     raise
-  print('  system_users: 1 (INTERACTIVE, enabled, %s)' % record.username)
-  print('  system_user_identities: 1 (MICROSOFT)')
-  print('  system_user_roles: 1 (ROLE_GLOBAL_ADMIN)')
-  print('  system_user_entitlements: %d (%s)' % (len(entitlements), ', '.join(e['pub_name'] for e in entitlements)))
+  print('  system_accounts_users: 1 (INTERACTIVE, enabled, %s)' % record.username)
+  print('  system_accounts_identities: 1 (MICROSOFT)')
+  print('  system_accounts_roles: 1 (ROLE_GLOBAL_ADMIN)')
+  print('  system_accounts_entitlements: %d (%s)' % (len(entitlements), ', '.join(e['pub_name'] for e in entitlements)))
   print('Init admin complete.')

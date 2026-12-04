@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # OrganizationsExecutionModule
 # ----------------------------------------------------------------------------
 # Executor (Execution) for the Organizations component: reads and writes
-# system_organizations and system_organization_members through the
+# system_organizations and system_organizations_members through the
 # account:organizations and account:organization_members operations.
 #
 # STUB — contract to be defined with the account:organizations ops; no

@@ -1,4 +1,4 @@
-import logging
+import logging, re
 
 from typing import Any
 
@@ -6,6 +6,16 @@ from server.kernel import SecurityContext
 from . import BaseDatabaseTransactionProvider, ComposedDatabaseManagementProvider
 
 logger = logging.getLogger(__name__.split('.')[-1])
+
+_PROCEDURE_HEADER = re.compile(r"^\s*CREATE\s+(?:OR\s+ALTER\s+)?PROC(?:EDURE)?\b", re.IGNORECASE)
+
+# constraint_disposition (hard-coded map): Mirrors the enum rows until the
+# lookup is resolved by enum value. 0 NO_ACTION emits no clause.
+_CONSTRAINT_DISPOSITION_DDL: dict[int, str] = {
+  1: "CASCADE",
+  2: "SET NULL",
+  3: "SET DEFAULT",
+}
 
 
 class MssqlManagementProvider(ComposedDatabaseManagementProvider):
@@ -44,3 +54,89 @@ class MssqlManagementProvider(ComposedDatabaseManagementProvider):
        WHERE t.name = ?
        FOR JSON PATH, INCLUDE_NULL_VALUES"""
     return await self._provider.query(sql, (table,), context.key_guid)
+
+  # -- DDL builders (protected) ----------------------------------------------
+  # The MSSQL text of a declared table, index, constraint or procedure, from
+  # contract rows as the db:contracts:db read operations return them. Not
+  # reached from generate or alter yet; the REPL keeps its own copy until
+  # install drives the DDL workflow.
+
+  def _upper_sql_functions(self, expr: str | None) -> str | None:
+    if not expr:
+      return expr
+    return re.sub(r"\b([a-z_][a-z0-9_]*)\s*\(", lambda m: m.group(1).upper() + "(", expr, flags=re.IGNORECASE)
+
+  def _column_ddl(self, col: dict) -> str:
+    ctype = col["pub_mssql_type"]
+    if col.get("pub_emits_length"):
+      length = col.get("pub_max_length") or col.get("pub_default_length")
+      if length is None:
+        raise ValueError(
+          "column %s has type %s which emits length but no length value (pub_max_length or pub_default_length)"
+          % (col["pub_name"], col["pt_name"])
+        )
+      ctype = "%s(%d)" % (ctype, length)
+    parts = ["[%s]" % col["pub_name"], ctype]
+    default_value = col.get("pub_default_value")
+    if default_value:
+      parts.append("DEFAULT (%s)" % self._upper_sql_functions(default_value))
+    if col.get("pub_is_nullable"):
+      parts.append("NULL")
+    else:
+      parts.append("NOT NULL")
+    return " ".join(parts)
+
+  def _build_create_table(self, table: dict, columns: list[dict]) -> str:
+    table_columns = [c for c in columns if c["ref_table_guid"] == table["key_guid"]]
+    table_columns.sort(key=lambda c: c["pub_ordinal"])
+    col_lines = ["  %s" % self._column_ddl(c) for c in table_columns]
+    return "CREATE TABLE [%s].[%s] (\n%s\n);" % (
+      table["pub_schema"], table["pub_name"], ",\n".join(col_lines)
+    )
+
+  def _build_create_index(self, idx: dict, table: dict, idx_columns: list[dict]) -> str:
+    unique = "UNIQUE " if idx.get("pub_is_unique") else ""
+    clustered = "CLUSTERED " if idx["pub_is_clustered"] else "NONCLUSTERED "
+    cols = [c for c in idx_columns if c["ref_index_guid"] == idx["key_guid"]]
+    cols.sort(key=lambda c: c["pub_ordinal"])
+    col_list = ", ".join("[%s]" % c["pub_name"] for c in cols)
+    return "CREATE %s%sINDEX [%s] ON [%s].[%s] (%s);" % (
+      unique, clustered, idx["pub_name"], table["pub_schema"], table["pub_name"], col_list
+    )
+
+  def _build_constraint(self, con: dict, table: dict, ref_table: dict | None, con_columns: list[dict]) -> str:
+    cols = [c for c in con_columns if c["ref_constraint_guid"] == con["key_guid"]]
+    cols.sort(key=lambda c: c["pub_ordinal"])
+    src_cols = ", ".join("[%s]" % c["pub_name"] for c in cols)
+    match con["pe_name"]:
+      case "PRIMARY_KEY":
+        body = "PRIMARY KEY %s (%s)" % ("CLUSTERED" if con["pub_is_clustered"] else "NONCLUSTERED", src_cols)
+      case "UNIQUE":
+        body = "UNIQUE %s (%s)" % ("CLUSTERED" if con["pub_is_clustered"] else "NONCLUSTERED", src_cols)
+      case "FOREIGN_KEY":
+        ref_cols = ", ".join("[%s]" % c["dc_referenced_name"] for c in cols)
+        body = "FOREIGN KEY (%s) REFERENCES [%s].[%s] (%s)" % (
+          src_cols, ref_table["pub_schema"], ref_table["pub_name"], ref_cols
+        )
+        disposition = con.get("pub_delete_disposition")
+        if disposition:
+          clause = _CONSTRAINT_DISPOSITION_DDL.get(disposition)
+          if clause:
+            body += " ON DELETE %s" % clause
+      case "CHECK":
+        body = "CHECK (%s)" % con["pub_expression"]
+      case _:
+        raise ValueError("unknown constraint kind: %s" % con["pe_name"])
+    return "ALTER TABLE [%s].[%s] ADD CONSTRAINT [%s] %s;" % (
+      table["pub_schema"], table["pub_name"], con["pub_name"], body
+    )
+
+  def _build_procedure_body(self, proc: dict) -> str:
+    # The catalog keeps a comment that shared the batch and blanks OR ALTER out
+    # of the header: emit from the CREATE line, as CREATE OR ALTER, with no CR.
+    lines = proc["pub_body_mssql"].replace("\r", "").split("\n")
+    start = next((i for i, line in enumerate(lines) if _PROCEDURE_HEADER.match(line)), None)
+    if start is None:
+      raise ValueError("%s.%s: definition has no CREATE PROCEDURE line" % (proc["pub_schema"], proc["pub_name"]))
+    body = "\n".join(line.rstrip() for line in lines[start:]).strip()
+    return _PROCEDURE_HEADER.sub("CREATE OR ALTER PROCEDURE", body, count=1)

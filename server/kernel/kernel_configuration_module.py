@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #
 # Bootstrap-phase registry module. Loads ALL config rows at startup into
 # an in-memory cache keyed by pub_key, through the operation
-# db:service:configuration:read_all:1 under the kernel context. All cache
+# db:service:system:configuration_read_all:1 under the kernel context. All cache
 # access is synchronous — config values are critical path and must be
 # available without async overhead.
 #
@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #
 #   version(context: SecurityContext) -> str             [async, database]
 #     The database_version row, read on every call through
-#     db:service:configuration:read_version:1 under the caller's context.
+#     db:service:system:configuration_read_version:1 under the caller's context.
 #     Names no constant and does not use the cache. Raises RuntimeError when
 #     the row is not there.
 #
@@ -66,7 +66,7 @@ class KernelConfigurationModule(BaseModule):
     await env.await_ready()
     kernel = kernel_context(uuid.UUID(env.get("NS_HASH")), env.get_hostname())
 
-    raw = await self._database.query(DBRequest("db:service:configuration:read_all:1", {}, kernel))
+    raw = await self._database.query(DBRequest("db:service:system:configuration_read_all:1", {}, kernel))
     rows = [] if raw is None else raw if isinstance(raw, list) else [raw]
     for entry in rows:
       self._cache[entry["pub_key"]] = entry.get("pub_value")
@@ -86,7 +86,7 @@ class KernelConfigurationModule(BaseModule):
     if database_version is None:
       # Either no row, or the read operation itself is not in this database
       # (an older schema than the kernel's has no such row).
-      message = "database_version could not be read through %s; this database is not initialised or predates kernel %s" % ("db:service:configuration:read_all:1", DATABASE_VERSION)
+      message = "database_version could not be read through %s; this database is not initialised or predates kernel %s" % ("db:service:system:configuration_read_all:1", DATABASE_VERSION)
     elif tuple(int(p) for p in database_version.split('.')) < tuple(int(p) for p in DATABASE_VERSION.split('.')):
       if setup_enabled:
         logger.info("HERE IS WHERE WE WOULD MIGRATE THE DATABASE TO THE NEW SCHEMA (%s -> %s)", database_version, DATABASE_VERSION)
@@ -119,10 +119,10 @@ class KernelConfigurationModule(BaseModule):
     return dict(self._cache)
 
   async def version(self, context: SecurityContext) -> str:
-    raw = await self._database.query(DBRequest("db:service:configuration:read_version:1", {}, context))
+    raw = await self._database.query(DBRequest("db:service:system:configuration_read_version:1", {}, context))
     row = raw if isinstance(raw, dict) else (raw[0] if raw else None)
     if row is None or row.get("pub_value") is None:
-      raise RuntimeError("db:service:configuration:read_version:1 returned no database_version")
+      raise RuntimeError("db:service:system:configuration_read_version:1 returned no database_version")
     return row["pub_value"]
 
   def flush(self):

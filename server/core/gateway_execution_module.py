@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #
 # The RPC channel: on seal the gateway mints ONE anonymous session context
 # (KernelSecurityOperationsModule.mint: no parent, actor and principal the
-# anonymous account system_users:anonymous by formula, channel RPC, sealed).
+# anonymous account system_accounts_users:anonymous by formula, channel RPC, sealed).
 # It lives in memory: every anonymous request runs under it and nothing is
 # written for it unless a refusal is recorded under it.
 # The RPC provider is constructed with RpcOperationsModule.dispatch, a getter
@@ -237,7 +237,7 @@ class GatewayExecutionModule(BaseModule):
     # The one anonymous session the RPC channel dispatches under: carried in
     # memory, nothing written. A mint that fails raises and stops the seal:
     # no session is supplied instead.
-    anonymous = deterministic_guid(self._namespace, "system_users", ANONYMOUS)
+    anonymous = deterministic_guid(self._namespace, "system_accounts_users", ANONYMOUS)
     self._session = self._kernel_security.mint(None, anonymous, anonymous, SESSION_CHANNEL, True)
     logger.info("RPC session context minted")
     # A provider that cannot connect raises here and stops the seal.

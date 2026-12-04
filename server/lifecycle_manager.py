@@ -58,7 +58,7 @@ R = TypeVar("R", bound=BaseModel)
 #     2. _check_listing()         The listing is the gate (Aaron 2026-10-21):
 #                                 every loaded module and both kernel
 #                                 services must have their
-#                                 contracts_modules row, every loadable row
+#                                 modules row, every loadable row
 #                                 (MANAGER, EXECUTOR, PRIMITIVE) in a sealed
 #                                 manifest package must be a loaded module.
 #                                 Then the boot gate (below). The boot line
@@ -86,7 +86,7 @@ R = TypeVar("R", bound=BaseModel)
 # refuse at call time, because the rows it compares against are unreadable
 # until the Database modules are up. It refuses after start_all, inside the
 # listing gate, under the kernel context, reading
-# db:contracts:modules:read_dependencies:1 (an unreadable or empty read
+# db:contracts:modules:dependency_read_all:1 (an unreadable or empty read
 # refuses). The boot is refused for:
 #   a. a noted pair with no declared row (an INHERITS row does not declare a
 #      get_module call);
@@ -194,21 +194,21 @@ class LifecycleManager:
 
   async def _check_listing(self, loaded: list[type]):
     database = self.modules.get(DatabaseOperationsModule)
-    listings = await self._read_rows(database, "db:contracts:modules:read_all:1", ModuleListing)
-    manifest = {package.key_guid: package for package in await self._read_rows(database, "db:contracts:db:list_manifest_rows:1", PackageManifestRow)}
+    listings = await self._read_rows(database, "db:contracts:modules:module_read_all:1", ModuleListing)
+    manifest = {package.key_guid: package for package in await self._read_rows(database, "db:service:packages:manifest_read_all:1", PackageManifestRow)}
 
     listed_names = {listing.pub_name for listing in listings}
     for module_class in loaded:
       if module_class.__name__ not in listed_names:
-        self._refuse("module %s is not listed in contracts_modules" % module_class.__name__)
+        self._refuse("module %s is not listed in modules" % module_class.__name__)
     # The two kernel services are listed (role SERVICE) and never loaded; the
     # listing is the gate for them as it is for the modules.
     for service in (type(self), type(self.modules)):
       if service.__name__ not in listed_names:
-        self._refuse("service %s is not listed in contracts_modules" % service.__name__)
+        self._refuse("service %s is not listed in modules" % service.__name__)
 
     namespace = uuid.UUID(self.modules.get(EnvironmentVariablesModule).get("NS_HASH"))
-    roles = {deterministic_guid(namespace, "contracts_primitives_enums", "module_role.%s" % role): role for role in LOADABLE_ROLES}
+    roles = {deterministic_guid(namespace, "primitives_enums", "module_role.%s" % role): role for role in LOADABLE_ROLES}
     loaded_names = {module_class.__name__ for module_class in loaded}
     role_of = {listing.pub_name: roles.get(listing.ref_role_enum_guid, "OTHER") for listing in listings}
     loaded_by_role = Counter(role_of[name] for name in loaded_names)
@@ -233,13 +233,13 @@ class LifecycleManager:
   async def _check_dependencies(self, database: DatabaseOperationsModule, listings: list[ModuleListing], loaded_names: set[str], namespace: uuid.UUID) -> int:
     # The boot gate: the noted get_module pairs against the declared rows.
     # Returns the number of noted pairs checked.
-    rows = await self._read_rows(database, "db:contracts:modules:read_dependencies:1", ModuleDependencyRow)
+    rows = await self._read_rows(database, "db:contracts:modules:dependency_read_all:1", ModuleDependencyRow)
     if not rows:
-      self._refuse("db:contracts:modules:read_dependencies:1 returned no rows: the module graph cannot be checked")
+      self._refuse("db:contracts:modules:dependency_read_all:1 returned no rows: the module graph cannot be checked")
     noted = set(self._noted)
     try:
       by_name = {listing.pub_name: listing for listing in listings}
-      open_roles = {deterministic_guid(namespace, "contracts_primitives_enums", "module_role.%s" % role) for role in CROSS_COMPONENT_ROLES}
+      open_roles = {deterministic_guid(namespace, "primitives_enums", "module_role.%s" % role) for role in CROSS_COMPONENT_ROLES}
       declared: dict[tuple[str, str], set[str]] = {}
       for row in rows:
         if row.pub_kind not in DEPENDENCY_KINDS:
@@ -249,13 +249,13 @@ class LifecycleManager:
       for module, dependency in sorted(noted):
         source, target = by_name.get(module), by_name.get(dependency)
         if source is None or target is None:
-          self._refuse("dependency %s -> %s was noted, but %s has no contracts_modules row" % (module, dependency, module if source is None else dependency))
+          self._refuse("dependency %s -> %s was noted, but %s has no modules row" % (module, dependency, module if source is None else dependency))
         for listing in (source, target):
           if listing.ref_role_enum_guid is None or listing.ref_component_guid is None:
             self._refuse("dependency %s -> %s was noted, but %s has no role or no component" % (module, dependency, listing.pub_name))
         kinds = declared.get((module, dependency), set()) - {"INHERITS"}
         if not kinds:
-          self._refuse("dependency %s -> %s was noted at startup and has no row in contracts_modules_dependencies" % (module, dependency))
+          self._refuse("dependency %s -> %s was noted at startup and has no row in modules_dependencies" % (module, dependency))
         if "EXTENDS" not in kinds and source.ref_component_guid != target.ref_component_guid and target.ref_role_enum_guid not in open_roles:
           self._refuse("dependency %s -> %s crosses components to a module whose role is not %s" % (module, dependency, " or ".join(CROSS_COMPONENT_ROLES)))
 

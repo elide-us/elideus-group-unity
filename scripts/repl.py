@@ -2,6 +2,7 @@ from __future__ import annotations
 import asyncio
 
 from scriptlib import connect, make_installer, install, list_packages, uninstall, make_package, make_requirements, populate, init_admin
+from migrate_0_2_5 import migrate  # TEMPORARY: the 0.2.5 rename; goes once 0.2.5 is exported
 
 
 HELP_TEXT = """\
@@ -9,8 +10,8 @@ Available commands:
   help                          Show this help message
   exit, quit                    Exit the console
   reconnect <dbname>            Connect to a different database
-  populate                      Reflect sys.* into contracts_db_* (fill kernel tables)
-  make installer [name]         Read contracts_db_*, write <name>_YYYYMMDD.sql (the kernel installer)
+  populate                      Reflect sys.* into db_* (fill kernel tables)
+  make installer [name]         Read db_*, write <name>_YYYYMMDD.sql (the kernel installer)
   make package [name]           Export one package's owned rows -> <name>.json.gz (default: kernel)
   make requirements             Write requirements.txt + requirements-dev.txt from the library primitive rows
   install <file>                Install a package file (.json or .json.gz): register → schema → materialize → data → seal
@@ -18,6 +19,8 @@ Available commands:
   uninstall <name>              Show uninstall plan (dry run)
   uninstall <name> confirm      Execute uninstall
   init admin                    Sign in with Microsoft; make that account the first global admin (once)
+  migrate 0.2.5                 TEMPORARY: plan the 0.2.4 -> 0.2.5 rename in place (dry run, writes nothing)
+  migrate 0.2.5 confirm         TEMPORARY: apply it in one transaction
   <raw sql>                     Run as-is, print rows or rowcount
 """
 
@@ -85,6 +88,16 @@ async def interactive_console(conn):
           await list_packages(conn)
         except Exception as e:
           print('Error listing: %s' % e)
+      case ['migrate', '0.2.5']:
+        try:
+          await migrate(conn, confirm=False)
+        except Exception as e:
+          print('Error migrating: %s' % e)
+      case ['migrate', '0.2.5', 'confirm']:
+        try:
+          await migrate(conn, confirm=True)
+        except Exception as e:
+          print('Error migrating: %s' % e)
       case ['uninstall', name]:
         try:
           await uninstall(conn, name, confirm=False)

@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # Database schema version this kernel is built for. Setup mode compares it
 # with the database_version configuration row; the installer and migration
 # scripts are generated from it.
-DATABASE_VERSION = "0.2.4"
+DATABASE_VERSION = "0.2.5"
 
 # The code a host ends its process with when its registry row says
 # RELOADING, for the host runtime to restart it on: neither 0 (setup mode's
@@ -61,7 +61,7 @@ class BaseProvider(ABC):
 # (ModuleManager.discover): it walks the whole server/ folder and imports every
 # file whose name ends in _module.py; the suffix is the only rule, the class is
 # named from the file stem, one instance of each is registered. No folder list,
-# no package filter, no order. The listing (etg.contracts_modules) does not
+# no package filter, no order. The listing (etg.modules) does not
 # choose what loads: after start_all the LifecycleManager's listing gate
 # refuses the boot when a loaded module has no row, or a loadable row in a
 # sealed package was not loaded.
@@ -103,7 +103,7 @@ class BaseProvider(ABC):
 #                   .note_dependency) and nothing more: same argument, same
 #                   return, no refusal, no ordering. The note is an
 #                   observation for the boot gate, which the lifecycle runs
-#                   after start_all against contracts_modules_dependencies.
+#                   after start_all against modules_dependencies.
 #                   It cannot refuse at call time: the rows are unreadable
 #                   until the Database modules are up.
 #
@@ -277,21 +277,21 @@ class AccessDenied(Exception):
 # Derived by formula over NS_HASH and the hostname EnvironmentVariablesModule
 # reads; any module derives it, nothing passes it. Key per process:
 # system_security_contexts:kernel.<hostname>.<pid>. Actor and principal are
-# the service account (system_users:service); no parent; channel KERNEL; host
+# the service account (system_accounts_users:service); no parent; channel KERNEL; host
 # and instance are both this process's registered service_hosts row
 # (instance_key). Not sealed. KernelSecurityExecutionModule writes its row
 # once the host row exists.
 # ----------------------------------------------------------------------------
 
 def kernel_context(namespace: uuid.UUID, hostname: str) -> SecurityContext:
-  service = deterministic_guid(namespace, 'system_users', 'service')
+  service = deterministic_guid(namespace, 'system_accounts_users', 'service')
   instance = instance_key(namespace, hostname)
   return SecurityContext(
     key_guid=deterministic_guid(namespace, 'system_security_contexts', 'kernel.%s.%d' % (hostname, os.getpid())),
     ref_actor_guid=service,
     ref_principal_guid=service,
     ref_parent_context_guid=None,
-    ref_channel_enum_guid=deterministic_guid(namespace, 'contracts_primitives_enums', 'security_channel.KERNEL'),
+    ref_channel_enum_guid=deterministic_guid(namespace, 'primitives_enums', 'security_channel.KERNEL'),
     ref_host_guid=instance,
     ref_instance_guid=instance,
     pub_sealed=False,

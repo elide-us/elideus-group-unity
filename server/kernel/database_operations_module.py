@@ -41,7 +41,7 @@ def _subject(value: object) -> str:
 # SecurityContext the statement runs under. The module looks the
 # op name up in an in-memory cache and dispatches the cached SQL through
 # `DatabaseExecutionModule`. On cache miss the row is lazy-loaded from the
-# registry of database operations (etg.contracts_db_operations) by its name,
+# registry of database operations (etg.db_operations) by its name,
 # pub_op. That registry is the database's own: it shares no table with the
 # RPC registry and carries no role or entitlement.
 #
@@ -58,7 +58,7 @@ def _subject(value: object) -> str:
 # -- The operations gate -----------------------------------------------------
 # A request whose context is not a SecurityContext is refused before the op
 # is resolved: a denial row (ACCESS, NO_CONTEXT, subject the op) is written
-# FIRST through db:security:denials:create:1 under the kernel context, then
+# FIRST through db:system:security:denial_create:1 under the kernel context, then
 # AccessDenied is raised. If the denial write fails it is logged and the
 # refusal still raises. The same writer is handed to the executor at startup
 # (on_refuse), so the execution gate records its refusals without reaching
@@ -89,7 +89,7 @@ def _subject(value: object) -> str:
 #     participant Cache as registry cache
 #     participant Exec as DatabaseExecutionModule
 #
-#     Caller->>Ops: query(DBRequest("db:security:roles:read_all:1", {}, context))
+#     Caller->>Ops: query(DBRequest("db:service:security:role_read_all:1", {}, context))
 #     Ops->>Ops: gate: context is a SecurityContext
 #     Ops->>Cache: lookup by name
 #     alt cache hit
@@ -138,11 +138,11 @@ class DatabaseOperationsModule(BaseModule):
 
     bootstrap_sql = f"""
       SELECT
-        [cdo].[pub_op],
-        [cdo].[{self._query_column}]
-      FROM [etg].[contracts_db_operations] AS [cdo]
-      WHERE [cdo].[pub_bootstrap_element] = 1
-        AND [cdo].[{self._query_column}] IS NOT NULL
+        [do].[pub_op],
+        [do].[{self._query_column}]
+      FROM [etg].[db_operations] AS [do]
+      WHERE [do].[pub_bootstrap_element] = 1
+        AND [do].[{self._query_column}] IS NOT NULL
       FOR JSON PATH;
     """
     raw = await self._db.query(bootstrap_sql, None, self._kernel)
@@ -171,10 +171,10 @@ class DatabaseOperationsModule(BaseModule):
     # The operation's own name seeks its row; a name with no row is unknown.
     sql = f"""
       SELECT
-        [cdo].[{self._query_column}]
-      FROM [etg].[contracts_db_operations] AS [cdo]
-      WHERE [cdo].[pub_op] = ?
-        AND [cdo].[{self._query_column}] IS NOT NULL
+        [do].[{self._query_column}]
+      FROM [etg].[db_operations] AS [do]
+      WHERE [do].[pub_op] = ?
+        AND [do].[{self._query_column}] IS NOT NULL
       FOR JSON PATH, WITHOUT_ARRAY_WRAPPER;
     """
     raw = await self._db.query(sql, (op,), self._kernel)
@@ -230,22 +230,22 @@ class DatabaseOperationsModule(BaseModule):
     # through the gate, so a refusal cannot recurse.
     if self._kernel is None or self._namespace is None:
       raise RuntimeError("no kernel context: the module has not started")
-    sql = await self._resolve("db:security:denials:create:1")
+    sql = await self._resolve("db:system:security:denial_create:1")
     if sql is None:
-      raise RuntimeError("db:security:denials:create:1 is not resolvable")
+      raise RuntimeError("db:system:security:denial_create:1 is not resolvable")
     # Parameter order is the operation's input model order.
     params = (
       str(uuid.uuid4()).upper(),
       None,
       self._kernel.key_guid,
-      deterministic_guid(self._namespace, "contracts_primitives_enums", "security_layer.ACCESS"),
-      deterministic_guid(self._namespace, "contracts_primitives_enums", "denial_reason.NO_CONTEXT"),
+      deterministic_guid(self._namespace, "primitives_enums", "security_layer.ACCESS"),
+      deterministic_guid(self._namespace, "primitives_enums", "denial_reason.NO_CONTEXT"),
       self._kernel.ref_host_guid,
       subject,
     )
     affected = await self._db.execute(sql, params, self._kernel)
     if affected != 1:
-      raise RuntimeError("%s affected %s rows, expected 1" % ("db:security:denials:create:1", affected))
+      raise RuntimeError("%s affected %s rows, expected 1" % ("db:system:security:denial_create:1", affected))
 
   def flush(self):
     self._registry.clear()

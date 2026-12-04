@@ -155,10 +155,10 @@ class WorkflowExecutionModule(BaseModule):
     await self._security.await_ready()
     self._rpc = self.get_module(RpcOperationsModule)
     await self._rpc.await_ready()
-    self._status = {n: deterministic_guid(self._namespace, "contracts_primitives_enums", "task_status.%s" % n) for n in STATUSES}
-    self._disposition = {n: deterministic_guid(self._namespace, "contracts_primitives_enums", "task_disposition.%s" % n) for n in DISPOSITIONS}
-    self._sequence_guid = deterministic_guid(self._namespace, "system_sequences", BATCH_SEQUENCE)
-    self._module_guid = deterministic_guid(self._namespace, "contracts_modules", self.__class__.__name__)
+    self._status = {n: deterministic_guid(self._namespace, "primitives_enums", "task_status.%s" % n) for n in STATUSES}
+    self._disposition = {n: deterministic_guid(self._namespace, "primitives_enums", "task_disposition.%s" % n) for n in DISPOSITIONS}
+    self._sequence_guid = deterministic_guid(self._namespace, "system_audit_sequences", BATCH_SEQUENCE)
+    self._module_guid = deterministic_guid(self._namespace, "modules", self.__class__.__name__)
     providers = discover_classes(f"{__package__}.workflow_execution_providers", "_provider")
     workers = discover_classes(f"{__package__}.workflow_execution_providers", "_worker")
     self._task_provider = providers[TASK_PROVIDER](self._database)
@@ -172,7 +172,7 @@ class WorkflowExecutionModule(BaseModule):
     # The definitions catalogue (service_workflow_definitions) is an internal accounting read: one registry operation
     # dispatched by name through the Database Manager at startup (Aaron 2026-11-02: the ME layer, not a provider).
     # A startup read: the kernel context.
-    raw = await self._database.query(DBRequest("db:workflow:definitions:read_all:1", {}, self._kernel))
+    raw = await self._database.query(DBRequest("db:service:workflow:definition_read_all:1", {}, self._kernel))
     rows = [] if raw is None else raw if isinstance(raw, list) else [raw]
     self._definitions = {row["pub_name"]: row for row in rows}
     if self._definitions:
