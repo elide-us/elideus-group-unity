@@ -1,8 +1,10 @@
 from __future__ import annotations
 import asyncio
 
-from scriptlib import connect, make_installer, install, list_packages, uninstall, make_package, make_requirements, populate, init_admin
-from migrate_0_2_5 import migrate  # TEMPORARY: the 0.2.5 rename; goes once 0.2.5 is exported
+from scriptlib import connect, make_installer, install, list_packages, uninstall, make_package, make_requirements, populate, init_admin, login
+# migrate (future setup module): Unwired after the 0.2.5 rename ran; kept until the setup module owns migrations.
+# Code: migrations/v0.2.5/migrate_0_2_5.py. Handoff: TheOracleMCP entry F052752C-2652-401B-ACF1-7C8DF9279E8E.
+# from migrate_0_2_5 import migrate
 
 
 HELP_TEXT = """\
@@ -19,10 +21,12 @@ Available commands:
   uninstall <name>              Show uninstall plan (dry run)
   uninstall <name> confirm      Execute uninstall
   init admin                    Sign in with Microsoft; make that account the first global admin (once)
-  migrate 0.2.5                 TEMPORARY: plan the 0.2.4 -> 0.2.5 rename in place (dry run, writes nothing)
-  migrate 0.2.5 confirm         TEMPORARY: apply it in one transaction
+  login                         Sign in through the running server (UNITY_URL) and test the session: bearer, refresh, sign out
   <raw sql>                     Run as-is, print rows or rowcount
 """
+# migrate (future setup module): its help lines, unwired with the command; see the note at the import.
+#   migrate 0.2.5                 plan the 0.2.4 -> 0.2.5 rename in place (dry run, writes nothing)
+#   migrate 0.2.5 confirm         apply it in one transaction
 
 
 async def interactive_console(conn):
@@ -83,21 +87,27 @@ async def interactive_console(conn):
           await init_admin(conn)
         except Exception as e:
           print('Error initializing admin: %s' % e)
+      case ['login']:
+        try:
+          await login(conn)
+        except Exception as e:
+          print('Error logging in: %s' % e)
       case ['list', 'packages']:
         try:
           await list_packages(conn)
         except Exception as e:
           print('Error listing: %s' % e)
-      case ['migrate', '0.2.5']:
-        try:
-          await migrate(conn, confirm=False)
-        except Exception as e:
-          print('Error migrating: %s' % e)
-      case ['migrate', '0.2.5', 'confirm']:
-        try:
-          await migrate(conn, confirm=True)
-        except Exception as e:
-          print('Error migrating: %s' % e)
+      # migrate (future setup module): unwired; see the note at the import.
+      # case ['migrate', '0.2.5']:
+      #   try:
+      #     await migrate(conn, confirm=False)
+      #   except Exception as e:
+      #     print('Error migrating: %s' % e)
+      # case ['migrate', '0.2.5', 'confirm']:
+      #   try:
+      #     await migrate(conn, confirm=True)
+      #   except Exception as e:
+      #     print('Error migrating: %s' % e)
       case ['uninstall', name]:
         try:
           await uninstall(conn, name, confirm=False)

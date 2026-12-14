@@ -11,6 +11,7 @@ from server.kernel.kernel_configuration_module import KernelConfigurationModule
 from server.kernel.kernel_security_operations_module import KernelSecurityOperationsModule
 from server.helpers import deterministic_guid, discover_classes
 from .gateway_execution_providers import BaseGatewayProvider, BaseGatewayWorker, IoRequest, IoResponse
+from .auth_operations_module import AuthOperationsModule
 from .rpc_operations_module import RpcOperationsModule
 from .workflow_operations_module import WorkflowOperationsModule
 from .discord_operations_module import DiscordOperationsModule
@@ -40,10 +41,13 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # It lives in memory: every anonymous request runs under it and nothing is
 # written for it unless a refusal is recorded under it.
 # The RPC provider is constructed with RpcOperationsModule.dispatch, a getter
-# for that session (None before seal and from unseal on) and the gateway's
-# denial writer; it refuses a request that presents a credential (IDENTITY,
-# NO_IDENTITY) and dispatches everything else under the session. The gateway
-# decides nothing else: every other gate is RPC's.
+# for that session (None before seal and from unseal on), the credential
+# resolver and the gateway's denial writer. A request with a bearer runs
+# under a context built in memory for the account Auth resolves it to (no
+# parent, actor and principal the account, channel RPC, sealed); a bearer
+# Auth refuses is refused here (IDENTITY, Auth's reason) and never treated
+# as anonymous. Everything else runs under the session. The gateway decides
+# nothing else: every other gate is RPC's.
 #
 # The guild registry is kept by a WORKFLOW, never by a direct call: the
 # discord_guild_sync definition's one step is urn:system:discord:sync_guilds:1
@@ -88,8 +92,9 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #   never a row. NS_HASH and the hostname = the kernel context and the
 #   anonymous account key)
 #   KernelConfigurationModule (the discord_* configuration rows)
-#   KernelSecurityOperationsModule (mints the session, writes the gateway's
-#   denials)
+#   KernelSecurityOperationsModule (mints the session and the bearer
+#   contexts, writes the gateway's denials)
+#   AuthOperationsModule (resolve_bearer: the account a bearer speaks for)
 #   RpcOperationsModule (the RPC provider's dispatch)
 #   WorkflowOperationsModule (declares discord_guild_sync)
 #   DiscordOperationsModule (the guild registry)
@@ -127,6 +132,7 @@ class GatewayExecutionModule(BaseModule):
     self._queue: asyncio.Queue | None = None
     self._discord: DiscordOperationsModule | None = None
     self._rpc: RpcOperationsModule | None = None
+    self._auth: AuthOperationsModule | None = None
     self._kernel_security: KernelSecurityOperationsModule | None = None
     self._namespace: uuid.UUID | None = None
     self._kernel: SecurityContext | None = None
@@ -150,6 +156,8 @@ class GatewayExecutionModule(BaseModule):
     await self._kernel_security.await_ready()
     self._rpc = self.get_module(RpcOperationsModule)
     await self._rpc.await_ready()
+    self._auth = self.get_module(AuthOperationsModule)
+    await self._auth.await_ready()
     self._namespace = uuid.UUID(env.get("NS_HASH"))
     self._kernel = kernel_context(self._namespace, env.get_hostname())
     token = env.get(SECRET)
@@ -175,7 +183,7 @@ class GatewayExecutionModule(BaseModule):
         self._providers[channel].on_guild_join = self._declare_guild_sync
         self._providers[channel].on_guild_remove = self._declare_guild_sync
       elif channel == RPC:
-        self._providers[channel] = provider(self._rpc.dispatch, self._session_context, self._refuse)
+        self._providers[channel] = provider(self._rpc.dispatch, self._session_context, self._resolve_credential, self._refuse)
       else:
         self._providers[channel] = provider()
     self._queue = asyncio.Queue()
@@ -215,6 +223,13 @@ class GatewayExecutionModule(BaseModule):
 
   def _session_context(self) -> SecurityContext | None:
     return self._session
+
+  async def _resolve_credential(self, credential: str) -> SecurityContext:
+    # The account a bearer speaks for, in a context built in memory for this
+    # request: nothing is written. Auth raises CredentialRefused for a bearer
+    # that does not prove a live session.
+    account = await self._auth.resolve_bearer(credential)
+    return self._kernel_security.mint(None, account, account, SESSION_CHANNEL, True)
 
   async def _refuse(self, layer: str, reason: str, subject: str) -> None:
     # The gateway's denial row: under the session, or under the kernel context
@@ -274,6 +289,7 @@ class GatewayExecutionModule(BaseModule):
     self._kernel = None
     self._namespace = None
     self._rpc = None
+    self._auth = None
     self._kernel_security = None
     self._discord = None
     self._workflow = None

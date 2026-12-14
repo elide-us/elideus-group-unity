@@ -410,11 +410,19 @@ async def _populate_tables(conn) -> dict[str, str]:
       kept.append(r)
   rows = kept
   guids: dict[str, str] = {}
-  taken_aliases: set[str] = set()
+  # An alias is DECLARED once it exists: a table that has a row keeps its
+  # alias, so a new table can never take an alias the stored queries,
+  # procedures and constraint names already use. Only a table with no row
+  # gets a generated one, unique against every alias already taken.
+  existing = await _query_json(conn, 'SELECT [key_guid], [pub_alias] FROM %s FOR JSON PATH' % _kt('db_tables'))
+  declared_aliases = {e['key_guid'].upper(): e['pub_alias'] for e in existing if e.get('pub_alias')}
+  taken_aliases: set[str] = set(declared_aliases.values())
   for r in rows:
     natural = '%s.%s' % (r['pub_schema'], r['pub_name'])
     g = _guid('db_tables', natural)
-    alias = _generate_alias(r['pub_name'], taken_aliases)
+    alias = declared_aliases.get(g)
+    if alias is None:
+      alias = _generate_alias(r['pub_name'], taken_aliases)
     taken_aliases.add(alias)
     await _merge(conn, 'db_tables', 'key_guid', {
       'key_guid': g,
@@ -2713,3 +2721,129 @@ async def init_admin(conn) -> None:
   print('  system_accounts_roles: 1 (ROLE_GLOBAL_ADMIN)')
   print('  system_accounts_entitlements: %d (%s)' % (len(entitlements), ', '.join(e['pub_name'] for e in entitlements)))
   print('Init admin complete.')
+
+
+# =============================================================================
+# login
+# =============================================================================
+#
+# The 0.2.6 test of the sign-in flow against a running server (UNITY_URL,
+# default http://localhost:8000), standard library only. It needs no
+# database connection. It never prints a token.
+#   1. Microsoft sign-in in the browser: authorization code with PKCE on the
+#      consumers authority, the app registration ENTRA_CLIENT_ID, redirect
+#      http://localhost:<port> (the public-client redirect init admin uses);
+#      the code is exchanged for the id_token.
+#   2. urn:auth:session:sign_in:1 with that id_token and a new fingerprint.
+#   3. urn:public:public:version:1 with the bearer: answered.
+#   4. urn:auth:session:refresh:1: a new bearer; the first bearer is now
+#      refused (its session rotated) and the new one is answered.
+#   5. urn:auth:session:sign_out:1: the new bearer is then refused.
+# Each step prints PASS or FAIL with the HTTP status and the error, if any.
+# =============================================================================
+
+def _http(url: str, data: bytes | None, headers: dict) -> tuple[int, dict | None]:
+  import urllib.request, urllib.error
+  request = urllib.request.Request(url, data=data, headers=headers, method='POST' if data is not None else 'GET')
+  try:
+    with urllib.request.urlopen(request, timeout=30) as response:
+      body = response.read()
+      return response.status, json.loads(body) if body else None
+  except urllib.error.HTTPError as e:
+    body = e.read()
+    try:
+      return e.code, json.loads(body) if body else None
+    except Exception:
+      return e.code, None
+
+
+def _rpc(base: str, urn: str, params: dict, bearer: str | None = None) -> tuple[int, dict | None]:
+  headers = {'Content-Type': 'application/json'}
+  if bearer is not None:
+    headers['Authorization'] = 'Bearer ' + bearer
+  return _http(base + '/rpc', json.dumps({'urn': urn, 'params': params}).encode('utf-8'), headers)
+
+
+def _microsoft_id_token(client_id: str) -> str:
+  import base64, hashlib, secrets, threading, urllib.parse, webbrowser
+  from http.server import BaseHTTPRequestHandler, HTTPServer
+  verifier = secrets.token_urlsafe(64)
+  challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode('ascii')).digest()).rstrip(b'=').decode('ascii')
+  state = secrets.token_urlsafe(16)
+  received: dict = {}
+
+  class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+      query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+      if 'code' in query or 'error' in query:
+        received.update({k: v[0] for k, v in query.items()})
+      self.send_response(200)
+      self.send_header('Content-Type', 'text/plain; charset=utf-8')
+      self.end_headers()
+      self.wfile.write(b'Sign-in received. You can close this window.')
+
+    def log_message(self, *args):
+      pass
+
+  server = HTTPServer(('localhost', 0), Handler)
+  redirect = 'http://localhost:%d' % server.server_port
+  authority = 'https://login.microsoftonline.com/consumers/oauth2/v2.0'
+  url = authority + '/authorize?' + urllib.parse.urlencode({
+    'client_id': client_id, 'response_type': 'code', 'redirect_uri': redirect, 'response_mode': 'query',
+    'scope': 'openid profile email', 'state': state, 'nonce': secrets.token_urlsafe(16),
+    'code_challenge': challenge, 'code_challenge_method': 'S256', 'prompt': 'select_account'})
+  thread = threading.Thread(target=lambda: [server.handle_request() for _ in range(3) if 'code' not in received and 'error' not in received], daemon=True)
+  thread.start()
+  print('Opening the browser to sign in...')
+  webbrowser.open(url)
+  thread.join(timeout=300)
+  server.server_close()
+  if received.get('state') != state or 'code' not in received:
+    raise RuntimeError('Microsoft sign-in did not complete (%s)' % received.get('error', 'no answer'))
+  status, body = _http(authority + '/token', urllib.parse.urlencode({
+    'client_id': client_id, 'grant_type': 'authorization_code', 'code': received['code'], 'redirect_uri': redirect,
+    'code_verifier': verifier, 'scope': 'openid profile email'}).encode('ascii'),
+    {'Content-Type': 'application/x-www-form-urlencoded'})
+  if status != 200 or not isinstance(body, dict) or not body.get('id_token'):
+    raise RuntimeError('Microsoft token exchange answered %d (%s)' % (status, (body or {}).get('error', 'no id_token')))
+  return body['id_token']
+
+
+async def login(conn=None) -> None:
+  client_id = os.getenv('ENTRA_CLIENT_ID')
+  if not client_id:
+    raise RuntimeError('ENTRA_CLIENT_ID not set')
+  base = os.getenv('UNITY_URL', 'http://localhost:8000').rstrip('/')
+  results: list[bool] = []
+
+  def check(step: str, status: int, body, expect: int) -> bool:
+    ok = status == expect
+    error = body.get('error') if isinstance(body, dict) else None
+    print('  %s %s: %d%s' % ('PASS' if ok else 'FAIL', step, status, (' ' + error) if error else ''))
+    results.append(ok)
+    return ok
+
+  id_token = await asyncio.to_thread(_microsoft_id_token, client_id)
+  fingerprint = str(uuid.uuid4())
+  status, body = await asyncio.to_thread(_rpc, base, 'urn:auth:session:sign_in:1',
+                                         {'provider': 'MICROSOFT', 'token': id_token, 'fingerprint': fingerprint})
+  if not check('sign in', status, body, 200):
+    return
+  first = body['element']
+  status, body = await asyncio.to_thread(_rpc, base, 'urn:public:public:version:1', {}, first['bearer'])
+  check('version with the bearer', status, body, 200)
+  status, body = await asyncio.to_thread(_rpc, base, 'urn:auth:session:refresh:1',
+                                         {'refresh_token': first['refresh_token'], 'fingerprint': fingerprint})
+  if not check('refresh', status, body, 200):
+    return
+  second = body['element']
+  status, body = await asyncio.to_thread(_rpc, base, 'urn:public:public:version:1', {}, first['bearer'])
+  check('the first bearer after refresh is refused', status, body, 401)
+  status, body = await asyncio.to_thread(_rpc, base, 'urn:public:public:version:1', {}, second['bearer'])
+  check('version with the new bearer', status, body, 200)
+  status, body = await asyncio.to_thread(_rpc, base, 'urn:auth:session:sign_out:1',
+                                         {'refresh_token': second['refresh_token'], 'fingerprint': fingerprint})
+  check('sign out', status, body, 200)
+  status, body = await asyncio.to_thread(_rpc, base, 'urn:public:public:version:1', {}, second['bearer'])
+  check('the bearer after sign out is refused', status, body, 401)
+  print('Login %s: %d of %d steps passed.' % ('complete' if all(results) else 'FAILED', sum(results), len(results)))

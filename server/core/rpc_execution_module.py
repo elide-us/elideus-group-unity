@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-from server.kernel import AccessDenied, BaseModule, SecurityContext, kernel_context
+from server.kernel import AccessDenied, BaseModule, SecurityContext, ServiceUnavailable, kernel_context
 from server.kernel.database_operations_module import DatabaseOperationsModule, DBRequest
 from server.kernel.environment_variables_module import EnvironmentVariablesModule
 from server.kernel.kernel_security_operations_module import KernelSecurityOperationsModule
@@ -86,7 +86,10 @@ class RpcFunction:
 #      model is 'void'.
 # An exception inside a check is that check's refusal. An AccessDenied raised
 # by the function itself was recorded by the layer that raised it; its reason
-# is answered as is. Any other failure of the function answers FAILED.
+# is answered as is. A ServiceUnavailable raised by the function (something
+# outside the application did not answer) is no refusal: its reason is
+# answered and nothing is recorded. Any other failure of the function
+# answers FAILED.
 #
 # The target is resolved at call time, never awaited at startup: Rpc does not
 # wait on the modules it dispatches to (Gateway, Workflow wait on Rpc).
@@ -253,6 +256,10 @@ class RpcExecutionModule(BaseModule):
     except AccessDenied as e:
       # Recorded by the layer that raised it; answered as is.
       logger.warning("RPC %r refused inside the function (%s): %s %s", subject, correlation, e.layer, e.reason)
+      return RpcResponse(ok=False, model=VOID, result=None, error=e.reason)
+    except ServiceUnavailable as e:
+      # Not a refusal: nothing is recorded.
+      logger.warning("RPC %r unavailable (%s): %s %s", subject, correlation, e.reason, e.subject)
       return RpcResponse(ok=False, model=VOID, result=None, error=e.reason)
     except Exception as e:
       logger.error("RPC %r failed (%s): %s", subject, correlation, type(e).__name__)

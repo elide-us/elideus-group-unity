@@ -28,6 +28,8 @@ app = FastAPI(lifespan=lifespan)
 # 'Bearer ', or the whole value); it is never logged. The answer: 200 with
 # the result JSON ('null' when the function returns nothing); otherwise only
 # {"error": <reason>} with the status mapped below, 500 for anything else.
+# PROVIDER_UNAVAILABLE (503) is no refusal: an identity provider did not
+# answer a sign-in.
 # ----------------------------------------------------------------------------
 
 RPC_CHANNEL = "rpc"
@@ -40,6 +42,7 @@ STATUS = {
   "DISABLED_ACCOUNT": 401,
   "NO_GRANT": 403,
   "UNKNOWN_TERM": 404,
+  "PROVIDER_UNAVAILABLE": 503,
 }
 FAILED = "FAILED"
 

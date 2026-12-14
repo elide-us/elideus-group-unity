@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # Database schema version this kernel is built for. Setup mode compares it
 # with the database_version configuration row; the installer and migration
 # scripts are generated from it.
-DATABASE_VERSION = "0.2.5"
+DATABASE_VERSION = "0.2.6"
 
 # The code a host ends its process with when its registry row says
 # RELOADING, for the host runtime to restart it on: neither 0 (setup mode's
@@ -266,6 +266,23 @@ class AccessDenied(Exception):
   def __init__(self, layer: str, reason: str, subject: str):
     super().__init__("%s %s %s" % (layer, reason, subject))
     self.layer = layer
+    self.reason = reason
+    self.subject = subject
+
+
+# ----------------------------------------------------------------------------
+# ServiceUnavailable: something outside the application that a call depends
+# on did not answer (an identity provider). It is not a refusal of the
+# caller: nothing is recorded, no denial row is written. RPC answers its
+# reason and the route answers 503.
+# ----------------------------------------------------------------------------
+#   reason   what is unavailable (PROVIDER_UNAVAILABLE)
+#   subject  which one: the provider's name
+# ----------------------------------------------------------------------------
+
+class ServiceUnavailable(Exception):
+  def __init__(self, reason: str, subject: str):
+    super().__init__("%s %s" % (reason, subject))
     self.reason = reason
     self.subject = subject
 

@@ -1,11 +1,12 @@
-"""TEMPORARY (0.2.5): the rename, applied in place to a 0.2.4 database from the REPL.
+"""The 0.2.5 rename, applied in place to a 0.2.4 database from the REPL (ran 2026-12-04).
 
   migrate 0.2.5            dry run: reads, plans, checks, writes nothing
   migrate 0.2.5 confirm    applies the plan in one transaction
 
 A REPL command and not a .sql file because the keys are uuid5 by formula (the REPL's own
 _guid), the aliases are populate's own generator, and the stored queries need a scoped
-rewrite. Remove this file and its two cases in repl.py once 0.2.5 is exported and validated."""
+rewrite. Unwired from scripts/repl.py; kept until the setup module owns migrations.
+Handoff: TheOracleMCP entry F052752C-2652-401B-ACF1-7C8DF9279E8E."""
 from __future__ import annotations
 import copy, re
 from collections import Counter, defaultdict
