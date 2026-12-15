@@ -849,7 +849,7 @@ async def _populate_procedures(conn) -> int:
 
 _PY_TO_TYPE = {'str': 'STRING', 'int': 'INT32', 'bool': 'BOOL', 'float': 'FLOAT64', 'bytes': 'BINARY', 'UUID': 'UUID'}
 _UNTYPED_NAMES = {'dict', 'Any', 'tuple', 'IntEnum', 'T', 'type', 'BaseModule', 'BaseDatabaseTransactionProvider',
-                  'FastAPI', 'Request', 'JSONResponse', 'Exception'}   # live handles of the process root and lifespan: DEFECT placeholders
+                  'FastAPI', 'Request', 'Response', 'JSONResponse', 'Exception'}   # live handles of the process root and lifespan: DEFECT placeholders
 _COLLECTION_NAMES = {'list', 'set', 'Iterable'}
 _RECORD_MODELS = {'DBRequest': 'db_request'}   # + every Pydantic BaseModel class, registered at reflection
 _RECORD_MODEL_BASE = 'BaseModel'

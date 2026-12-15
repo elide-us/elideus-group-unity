@@ -3,7 +3,7 @@ set -e
 rm -rf /app/tests \
        /app/scripts \
        /app/migrations \
-       /app/client \
+       /app/react_app \
        /app/*.cmd \
        /app/*.md \
        /app/*.txt \

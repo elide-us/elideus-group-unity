@@ -3,7 +3,7 @@ import logging
 from fastapi import FastAPI
 
 from server.kernel import BaseModule, SecurityContext
-from .rpc_execution_module import RpcExecutionModule, RpcRequest, RpcResponse
+from .rpc_execution_module import RpcExecutionModule, RpcRequest, RpcResponse, RpcTool
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
@@ -14,12 +14,16 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # function. The gateway hands it a request under the session context it
 # minted; the workflow hands it each step under the run context. Every gate
 # runs in the executor; a refusal is recorded and answered, never raised.
-# There is no other public function: nothing is callable around the gates.
+# Nothing is callable around the gates: tools is itself reached through them,
+# as urn:auth:mcp:tools:1.
 #
 # -- Contract ----------------------------------------------------------------
 #   dispatch(session, request) -> RpcResponse
 #   registered(urn) -> bool        [sync, cache-only] the URN is in the RPC
 #                                  registry (the workflow validates a step)
+#   tools(context) -> list[RpcTool]
+#                                  what this caller may call on its channel;
+#                                  its own gate is the MCP entitlement
 #
 # -- Dependencies ------------------------------------------------------------
 #   RpcExecutionModule
@@ -42,6 +46,9 @@ class RpcOperationsModule(BaseModule):
     if self._execution is None:
       return False
     return self._execution.registered(urn)
+
+  async def tools(self, context: SecurityContext) -> list[RpcTool]:
+    return await self._execution.tools(context)
 
   async def on_seal(self):
     pass

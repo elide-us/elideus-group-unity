@@ -9,8 +9,8 @@ from server.helpers import pascal_to_snake
 logger = logging.getLogger(__name__.split('.')[-1])
 
 # ----------------------------------------------------------------------------
-# IoRequest, IoResponse, DiscordGuild (future models): Defined here as stubs
-# until the Setup package generates Pydantic models from the database.
+# IoRequest, IoResponse, DiscordGuild, RouteRow (future models): Defined here
+# as stubs until the Setup package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class IoRequest(BaseModel):
@@ -39,6 +39,20 @@ class DiscordGuild(BaseModel):
   owner_id: int | None = None
   member_count: int | None = None
   region: str | None = None
+
+
+class RouteRow(BaseModel):
+  pub_ordinal: int
+  pub_name: str
+  pub_path: str
+  pub_kind: str
+  pub_module: str
+  pub_function: str | None = None
+  pub_methods: list[str]
+  pub_urn: str | None = None
+  pub_fields: list[str] | None = None
+  pub_request: str | None = None
+  pub_response: str | None = None
 
 
 # ----------------------------------------------------------------------------

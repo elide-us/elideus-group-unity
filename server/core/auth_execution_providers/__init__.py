@@ -12,7 +12,8 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # ----------------------------------------------------------------------------
 # IdentityClaims: what an identity provider proved. provider is the
 # identity_provider member name, subject the provider's subject normalized to
-# a GUID in upper case.
+# a GUID in upper case; nonce the value the sign-in was started with, when the
+# token carries one.
 # PublishedKey: one RSA signing key a provider publishes, as a JWK.
 
 class IdentityClaims(BaseModel):
@@ -21,6 +22,7 @@ class IdentityClaims(BaseModel):
   tenant: str | None = None
   email: str | None = None
   display: str
+  nonce: str | None = None
 
 
 class PublishedKey(BaseModel):
@@ -57,6 +59,13 @@ class PublishedKey(BaseModel):
 #                           prove the token (with that key, when it has one)
 #                           and read the identity off it. Raises ValueError
 #                           on anything it cannot prove.
+#   sign_in_address(state, nonce) -> str
+#                           [sync] where the browser goes to sign in when the
+#                           server brings the token itself (the MCP sign-in).
+#   exchange(code) -> str | None
+#                           ONE call trading the code the provider sent back
+#                           for its token. None when the provider refuses the
+#                           code; raises when it does not answer.
 # The defaults raise: a provider that does not implement them is a stub, and
 # a sign-in through a stub fails loud.
 # ----------------------------------------------------------------------------
@@ -76,3 +85,9 @@ class BaseIdentityProvider(BaseProvider):
 
   async def verify(self, token: str, key: PublishedKey | None) -> IdentityClaims:
     raise NotImplementedError("identity provider %s does not verify tokens (stub provider)" % type(self).__name__)
+
+  def sign_in_address(self, state: str, nonce: str) -> str:
+    raise NotImplementedError("identity provider %s has no sign-in address (stub provider)" % type(self).__name__)
+
+  async def exchange(self, code: str) -> str | None:
+    raise NotImplementedError("identity provider %s does not exchange codes (stub provider)" % type(self).__name__)

@@ -4,7 +4,7 @@ import re
 from fastapi import FastAPI
 
 from server.kernel import BaseModule, SecurityContext
-from .auth_execution_module import AuthExecutionModule, CredentialRefused, SessionTokens, NO_IDENTITY
+from .auth_execution_module import AccessToken, AuthExecutionModule, AuthorizationServer, CredentialRefused, ProtectedResource, SessionTokens, SignInPage, NO_IDENTITY
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
@@ -16,8 +16,8 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # bearer on a request into the account it speaks for.
 #
 # sign_in, refresh and sign_out are RPC functions (urn:auth:session:*:1),
-# reached under the anonymous session or a signed-in one; resolve_bearer is
-# the gateway's, never a URN. Every input is whitelisted here before the
+# reached under the anonymous session or a signed-in one; resolve_bearer and
+# resolve_access_token are the gateway's, never a URN. Every input is whitelisted here before the
 # executor is reached; a value of the wrong shape is refused with
 # ValueError (RPC answers FAILED), never trimmed or cut. A refusal of the
 # caller (a token that does not prove, a session that is not live, a
@@ -37,6 +37,13 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #     The account key a bearer speaks for. Raises CredentialRefused(reason):
 #     nothing is recorded here, the caller records. The key is for the
 #     server: never for a client, never for a log.
+#   protected_resource, authorization_server, authorize, callback, token
+#     The OAuth functions MCP clients need (urn:auth:oauth:*:1), one per
+#     protocol address the gateway proxies. Their inputs are checked by the
+#     executor, not here: a bad one is a recorded refusal the protocol names.
+#   resolve_access_token(token) -> str
+#     resolve_bearer for the token an MCP client holds. Neither accepts the
+#     other's.
 #
 # -- Dependencies ------------------------------------------------------------
 #   AuthExecutionModule
@@ -48,7 +55,7 @@ TOKEN_LENGTH = 16384
 REFRESH_TOKEN_LENGTH = 256
 BEARER_LENGTH = 4096
 
-__all__ = ["AuthOperationsModule", "CredentialRefused", "SessionTokens"]
+__all__ = ["AccessToken", "AuthOperationsModule", "AuthorizationServer", "CredentialRefused", "ProtectedResource", "SessionTokens", "SignInPage"]
 
 
 class AuthOperationsModule(BaseModule):
@@ -79,9 +86,31 @@ class AuthOperationsModule(BaseModule):
     await self._execution.sign_out(context, refresh_token, fingerprint)
 
   async def resolve_bearer(self, bearer: str) -> str:
-    if not isinstance(bearer, str) or not bearer or len(bearer) > BEARER_LENGTH or not bearer.isascii():
-      raise CredentialRefused(NO_IDENTITY)
+    self._bearer(bearer)
     return await self._execution.resolve_bearer(bearer)
+
+  async def resolve_access_token(self, token: str) -> str:
+    self._bearer(token)
+    return await self._execution.resolve_access_token(token)
+
+  async def protected_resource(self, context: SecurityContext) -> ProtectedResource:
+    return await self._execution.protected_resource(context)
+
+  async def authorization_server(self, context: SecurityContext) -> AuthorizationServer:
+    return await self._execution.authorization_server(context)
+
+  async def authorize(self, context: SecurityContext, client_id: str | None, redirect_uri: str | None, response_type: str | None, code_challenge: str | None, code_challenge_method: str | None, state: str | None, resource: str | None) -> SignInPage:
+    return await self._execution.authorize(context, client_id, redirect_uri, response_type, code_challenge, code_challenge_method, state, resource)
+
+  async def callback(self, context: SecurityContext, code: str | None, state: str | None, error: str | None) -> SignInPage:
+    return await self._execution.callback(context, code, state, error)
+
+  async def token(self, context: SecurityContext, grant_type: str | None, code: str | None, code_verifier: str | None, redirect_uri: str | None, client_id: str | None, refresh_token: str | None, resource: str | None) -> AccessToken:
+    return await self._execution.token(context, grant_type, code, code_verifier, redirect_uri, client_id, refresh_token, resource)
+
+  def _bearer(self, value: str) -> None:
+    if not isinstance(value, str) or not value or len(value) > BEARER_LENGTH or not value.isascii():
+      raise CredentialRefused(NO_IDENTITY)
 
   def _opaque(self, value: str, limit: int, name: str) -> None:
     # A token is ASCII with no space or control character.

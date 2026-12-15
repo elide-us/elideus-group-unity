@@ -1,5 +1,10 @@
+import json
 import logging
+import uuid
 from typing import Awaitable, Callable
+
+from fastapi import Request
+from fastapi.responses import JSONResponse
 
 from server.kernel import SecurityContext
 from . import BaseGatewayProvider, IoRequest, IoResponse
@@ -39,11 +44,38 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #                                      no credential was presented; the
 #                                      RpcResponse as an IoResponse
 #   A credential is never treated as anonymous, and never logged.
+#
+#   post_rpc(Request) -> JSONResponse, the channel's HTTP address: POST /rpc,
+#   bound to this method by the gateway executor from its etg.http_routes row.
+#     Body {"urn": str, "params": object}. It decides nothing: what it received
+#     becomes one IoRequest for handle() and RPC refuses. A body that is not a
+#     JSON object, a urn that is not a string (sent as ''), or params that are
+#     not an object (sent as their JSON text) all reach RPC and come back
+#     MALFORMED_OP through the one path, so every refusal is recorded. An
+#     Authorization header is passed as the credential (the value after
+#     'Bearer ', or the whole value); it is never logged. The answer: 200 with
+#     the result JSON ('null' when the function returns nothing); otherwise
+#     only {"error": <reason>} with the status mapped below, 500 for anything
+#     else. PROVIDER_UNAVAILABLE (503) is no refusal: an identity provider did
+#     not answer a sign-in.
 # ----------------------------------------------------------------------------
 
 IDENTITY = "IDENTITY"
 NO_IDENTITY = "NO_IDENTITY"
 VOID = "void"
+RPC_CHANNEL = "rpc"
+RPC_MODEL = "rpc_request"
+BEARER = "Bearer "
+STATUS = {
+  "MALFORMED_OP": 400,
+  "NO_IDENTITY": 401,
+  "REVOKED": 401,
+  "DISABLED_ACCOUNT": 401,
+  "NO_GRANT": 403,
+  "UNKNOWN_TERM": 404,
+  "PROVIDER_UNAVAILABLE": 503,
+}
+FAILED = "FAILED"
 
 
 class RpcGatewayProvider(BaseGatewayProvider):
@@ -89,3 +121,38 @@ class RpcGatewayProvider(BaseGatewayProvider):
       correlation_key=io_request.correlation_key,
     ))
     return IoResponse(ok=response.ok, model=response.model, result=response.result, error=response.error)
+
+  async def post_rpc(self, http_request: Request) -> JSONResponse:
+    correlation_key = str(uuid.uuid4()).upper()
+    try:
+      try:
+        body = await http_request.json()
+      except Exception:
+        body = None
+      urn = body.get("urn") if isinstance(body, dict) else None
+      params = body.get("params") if isinstance(body, dict) else None
+      authorization = http_request.headers.get("authorization")
+      credential = None
+      if authorization is not None:
+        credential = authorization[len(BEARER):] if authorization.startswith(BEARER) else authorization
+      response = await self.handle(IoRequest(
+        channel=RPC_CHANNEL,
+        operation=urn if isinstance(urn, str) else "",
+        model=RPC_MODEL,
+        params=json.dumps(params),
+        correlation_key=correlation_key,
+        credential=credential,
+      ))
+    except Exception as e:
+      # Never a stack trace to the caller, never the request in the log line.
+      logger.error("POST /rpc failed (%s): %s", correlation_key, type(e).__name__)
+      return JSONResponse(status_code=500, content={"error": FAILED})
+    if response.ok:
+      try:
+        content = json.loads(response.result) if response.result is not None else None
+      except Exception as e:
+        logger.error("POST /rpc result is not JSON (%s): %s", correlation_key, type(e).__name__)
+        return JSONResponse(status_code=500, content={"error": FAILED})
+      return JSONResponse(status_code=200, content=content)
+    reason = response.error if isinstance(response.error, str) and response.error else FAILED
+    return JSONResponse(status_code=STATUS.get(reason, 500), content={"error": reason})

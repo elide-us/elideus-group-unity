@@ -17,8 +17,8 @@ from .security_operations_module import SecurityOperationsModule
 logger = logging.getLogger(__name__.split('.')[-1])
 
 # ----------------------------------------------------------------------------
-# RpcRequest, RpcResponse (future models): Defined here as stubs until the
-# Setup package generates Pydantic models from the database.
+# RpcRequest, RpcResponse, RpcTool (future models): Defined here as stubs until
+# the Setup package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class RpcRequest(BaseModel):
@@ -34,9 +34,17 @@ class RpcResponse(BaseModel):
   error: str | None = None
 
 
+class RpcTool(BaseModel):
+  name: str
+  urn: str
+  notes: str | None
+  fields: list[str]
+
+
 # One dispatchable function, as db:contracts:urn:function_read_all:1 and
 # read_grants:1 describe it. fields are the input model's fields other than
 # context, in order; roles and entitlements are the two gates (upper-case keys).
+# channels are the ones it is offered on (channel_read_all:1), none by default.
 @dataclass(frozen=True)
 class RpcFunction:
   key_guid: str
@@ -48,6 +56,8 @@ class RpcFunction:
   fields: tuple[str, ...]
   roles: tuple[str, ...]
   entitlements: tuple[str, ...]
+  channels: tuple[str, ...]
+  notes: str | None
 
 
 # ----------------------------------------------------------------------------
@@ -97,6 +107,8 @@ class RpcFunction:
 # -- Contract ----------------------------------------------------------------
 #   dispatch(session, request) -> RpcResponse
 #   registered(urn) -> bool          [sync, cache-only] the URN is dispatchable
+#   tools(context) -> list[RpcTool]  the functions offered on the caller's
+#                                    channel whose two gates the caller passes
 #
 # -- Dependencies ------------------------------------------------------------
 #   DatabaseOperationsModule (the registry reads)
@@ -149,10 +161,14 @@ class RpcExecutionModule(BaseModule):
         roles.add(str(row["ref_role_guid"]).upper())
       if row.get("ref_entitlement_guid"):
         entitlements.add(str(row["ref_entitlement_guid"]).upper())
+    offers: dict[str, tuple[set[str], str | None]] = {}
+    for row in await self._rows("db:contracts:urn:channel_read_all:1", context):
+      if row.get("key_guid") and row.get("ref_channel_enum_guid"):
+        offers.setdefault(str(row["key_guid"]).upper(), (set(), row.get("pub_notes")))[0].add(str(row["ref_channel_enum_guid"]).upper())
     functions: dict[str, RpcFunction] = {}
     duplicates: set[str] = set()
     for row in await self._rows("db:contracts:urn:function_read_all:1", context):
-      entry = self._entry(row, grants)
+      entry = self._entry(row, grants, offers)
       if entry is None:
         continue
       if entry.urn in functions:
@@ -168,7 +184,7 @@ class RpcExecutionModule(BaseModule):
     else:
       logger.warning("No RPC functions loaded (empty registry or operation not found)")
 
-  def _entry(self, row: dict, grants: dict[str, tuple[set[str], set[str]]]) -> RpcFunction | None:
+  def _entry(self, row: dict, grants: dict[str, tuple[set[str], set[str]]], offers: dict[str, tuple[set[str], str | None]]) -> RpcFunction | None:
     names = ("pub_domain", "pub_subdomain", "pub_name", "pub_module", "pub_function", "key_guid")
     if not all(isinstance(row.get(n), str) and row.get(n) for n in names) or not isinstance(row.get("pub_version"), int):
       logger.error("RPC registry: a function row is incomplete; it is not dispatchable")
@@ -188,6 +204,7 @@ class RpcExecutionModule(BaseModule):
     output_model = row.get("pub_output_model")
     key = row["key_guid"].upper()
     roles, entitlements = grants.get(key, (set(), set()))
+    channels, notes = offers.get(key, (set(), None))
     return RpcFunction(
       key_guid=key,
       urn=urn,
@@ -198,10 +215,21 @@ class RpcExecutionModule(BaseModule):
       fields=tuple(fields[1:]),
       roles=tuple(sorted(roles)),
       entitlements=tuple(sorted(entitlements)),
+      channels=tuple(sorted(channels)),
+      notes=notes,
     )
 
   def registered(self, urn: str) -> bool:
     return isinstance(urn, str) and urn in self._functions
+
+  async def tools(self, context: SecurityContext) -> list[RpcTool]:
+    decoration = await self._security.resolve_decoration(context)
+    return [
+      RpcTool(name=entry.urn.removeprefix(NAMESPACE + ":").replace(":", "_"), urn=entry.urn, notes=entry.notes, fields=list(entry.fields))
+      for _, entry in sorted(self._functions.items())
+      if context.ref_channel_enum_guid.upper() in entry.channels
+      and self._security.evaluate(decoration, list(entry.roles), list(entry.entitlements)) is True
+    ]
 
   async def dispatch(self, session: SecurityContext, request: RpcRequest) -> RpcResponse:
     subject = request.urn if isinstance(request, RpcRequest) and isinstance(request.urn, str) else ""
