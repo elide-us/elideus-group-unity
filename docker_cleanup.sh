@@ -10,4 +10,5 @@ rm -rf /app/tests \
        /app/Dockerfile \
        /app/.env.example \
        /app/.gitignore \
-       /app/.github
+       /app/.github \
+       /app/dev.sh

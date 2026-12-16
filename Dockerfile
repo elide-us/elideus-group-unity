@@ -13,7 +13,7 @@ RUN curl -sSL -O https://packages.microsoft.com/config/debian/13/packages-micros
 
 RUN apt-get update \
     && ACCEPT_EULA=Y apt-get install -y --no-install-recommends \
-    msodbcsql18 unixodbc-dev libgssapi-krb5-2 \
+    msodbcsql18 unixodbc libodbc2 unixodbc-dev libgssapi-krb5-2 ffmpeg \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -25,9 +25,6 @@ WORKDIR /app
 ARG PYTHON_ENV=/app/venv
 ENV VIRTUAL_ENV=$PYTHON_ENV
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
-
-ARG AZURE_SQL_CONNECTION_STRING=""
-ENV AZURE_SQL_CONNECTION_STRING=$AZURE_SQL_CONNECTION_STRING
 
 COPY requirements.txt ./
  
