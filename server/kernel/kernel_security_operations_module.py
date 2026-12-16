@@ -31,6 +31,12 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #     security_layer and denial_reason member names; subject the URN or the
 #     operation.
 #
+#   record(context) -> None
+#     The context's own row, written when this process has not written it.
+#     A caller that is about to write a row naming the context (a grant
+#     names the context that granted it) calls this first. Raises when the
+#     row cannot be written.
+#
 # -- Dependencies ------------------------------------------------------------
 #   KernelSecurityExecutionModule
 # ----------------------------------------------------------------------------
@@ -53,6 +59,9 @@ class KernelSecurityOperationsModule(BaseModule):
 
   async def deny(self, context: SecurityContext, layer: str, reason: str, subject: str) -> None:
     await self._execution.deny(context, layer, reason, subject)
+
+  async def record(self, context: SecurityContext) -> None:
+    await self._execution.record(context)
 
   async def on_seal(self):
     pass

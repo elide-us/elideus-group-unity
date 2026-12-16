@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # NO_CONTEXT, subject the refused method) is written FIRST, then AccessDenied
 # is raised. If the denial write fails it is logged and the refusal still
 # raises. The writer is on_refuse: its Manager, DatabaseOperationsModule, sets
-# it at startup (it resolves db:security:denials:create:1 and writes under the
+# it at startup (it resolves db:system:security:denial_create:1 and writes under the
 # kernel context). This module never reaches the layer above it.
 #
 # -- Dependencies ------------------------------------------------------------

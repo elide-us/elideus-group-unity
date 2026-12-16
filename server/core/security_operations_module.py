@@ -4,7 +4,7 @@ from typing import Iterable
 from fastapi import FastAPI
 
 from server.kernel import BaseModule, SecurityContext
-from .security_execution_module import Decoration, SecurityExecutionModule
+from .security_execution_module import SecurityContextDecoration, SecurityExecutionModule
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #   groups() -> dict[str, set[str]]                [sync, cache-only]
 #   members_of(group: str) -> set[str]             [sync, cache-only]  transitive
 #   effective_roles(names: Iterable[str]) -> set[str]
-#   resolve_decoration(context) -> Decoration
+#   resolve_decoration(context) -> SecurityContextDecoration
 #   evaluate(decoration, role_guids, entitlement_guids) -> bool   [sync]
 #   create(context, name, display, notes=None, package_guid=None) -> str   (the key)
 #   update(context, name, display=None, notes=None) -> None
@@ -84,10 +84,10 @@ class SecurityOperationsModule(BaseModule):
   def effective_roles(self, names: Iterable[str]) -> set[str]:
     return self._execution.effective_roles(names)
 
-  async def resolve_decoration(self, context: SecurityContext) -> Decoration:
+  async def resolve_decoration(self, context: SecurityContext) -> SecurityContextDecoration:
     return await self._execution.resolve_decoration(context)
 
-  def evaluate(self, decoration: Decoration, role_guids: list[str], entitlement_guids: list[str]) -> bool:
+  def evaluate(self, decoration: SecurityContextDecoration, role_guids: list[str], entitlement_guids: list[str]) -> bool:
     return self._execution.evaluate(decoration, role_guids, entitlement_guids)
 
   async def create(self, context: SecurityContext, name: str, display: str, notes: str | None = None, package_guid: str | None = None) -> str:

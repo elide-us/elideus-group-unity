@@ -9,13 +9,8 @@ from server.kernel.database_operations_module import DatabaseOperationsModule
 logger = logging.getLogger(__name__.split('.')[-1])
 
 # ----------------------------------------------------------------------------
-# ServiceHost: one row of service_hosts, as the read operation returns it.
-# ----------------------------------------------------------------------------
-# A running process: its boot key, its host_status, the host name and pid it
-# is displayed by, the kernel version it runs, the core version it sealed
-# with (NULL until sealed), its connection count, when it started and when
-# it last beat. pub_lease_until is reserved for the primary lease and is not
-# written in v1.
+# ServiceHost (future model): Defined here as a stub until the Setup package
+# generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class ServiceHost(BaseModel):

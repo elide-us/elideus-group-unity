@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-from server.kernel import AccessDenied, BaseModule, SecurityContext, kernel_context
+from server.kernel import AccessDenied, BaseModule, SecurityContext, ServiceUnavailable, kernel_context
 from server.kernel.database_operations_module import DatabaseOperationsModule, DBRequest
 from server.kernel.environment_variables_module import EnvironmentVariablesModule
 from server.kernel.kernel_security_operations_module import KernelSecurityOperationsModule
@@ -17,16 +17,8 @@ from .security_operations_module import SecurityOperationsModule
 logger = logging.getLogger(__name__.split('.')[-1])
 
 # ----------------------------------------------------------------------------
-# The RPC envelope: RpcRequest in, RpcResponse out.
-# ----------------------------------------------------------------------------
-# urn is exactly urn:<domain>:<subdomain>:<function>:<version>; params is the
-# JSON object text of the function's input fields other than context;
-# correlation_key ties the response and its log lines to the request.
-# The response says whether the call ran, names the output model ('void' when
-# there is no result), and carries the result JSON text or the error: on a
-# refusal the denial_reason member name; FAILED when the dispatched function
-# itself raised or its return could not be serialized (not a refusal: the
-# gates had passed).
+# RpcRequest, RpcResponse, RpcTool (future models): Defined here as stubs until
+# the Setup package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class RpcRequest(BaseModel):
@@ -42,9 +34,17 @@ class RpcResponse(BaseModel):
   error: str | None = None
 
 
-# One dispatchable function, as db:contracts:urn:read_functions:1 and
+class RpcTool(BaseModel):
+  name: str
+  urn: str
+  notes: str | None
+  fields: list[str]
+
+
+# One dispatchable function, as db:contracts:urn:function_read_all:1 and
 # read_grants:1 describe it. fields are the input model's fields other than
 # context, in order; roles and entitlements are the two gates (upper-case keys).
+# channels are the ones it is offered on (channel_read_all:1), none by default.
 @dataclass(frozen=True)
 class RpcFunction:
   key_guid: str
@@ -56,6 +56,8 @@ class RpcFunction:
   fields: tuple[str, ...]
   roles: tuple[str, ...]
   entitlements: tuple[str, ...]
+  channels: tuple[str, ...]
+  notes: str | None
 
 
 # ----------------------------------------------------------------------------
@@ -89,12 +91,15 @@ class RpcFunction:
 #   6. params is a JSON object whose keys are exactly the input fields other
 #      than context; a key named context      else MALFORMED_OP
 #   7. fn(context, **params), awaited when it returns an awaitable
-#   8. the return serialized by the output-model rule: a scalar is
-#      {"value": x}, a record {"item": {...}}, a list {"items": [...]}; None
-#      is no result and the model is 'void'.
+#   8. the return serialized by the output-model rule: one result is
+#      {"element": x}, a list {"elements": [...]}; None is no result and the
+#      model is 'void'.
 # An exception inside a check is that check's refusal. An AccessDenied raised
 # by the function itself was recorded by the layer that raised it; its reason
-# is answered as is. Any other failure of the function answers FAILED.
+# is answered as is. A ServiceUnavailable raised by the function (something
+# outside the application did not answer) is no refusal: its reason is
+# answered and nothing is recorded. Any other failure of the function
+# answers FAILED.
 #
 # The target is resolved at call time, never awaited at startup: Rpc does not
 # wait on the modules it dispatches to (Gateway, Workflow wait on Rpc).
@@ -102,6 +107,8 @@ class RpcFunction:
 # -- Contract ----------------------------------------------------------------
 #   dispatch(session, request) -> RpcResponse
 #   registered(urn) -> bool          [sync, cache-only] the URN is dispatchable
+#   tools(context) -> list[RpcTool]  the functions offered on the caller's
+#                                    channel whose two gates the caller passes
 #
 # -- Dependencies ------------------------------------------------------------
 #   DatabaseOperationsModule (the registry reads)
@@ -110,9 +117,6 @@ class RpcFunction:
 #   SecurityOperationsModule (resolve_decoration, evaluate)
 # ----------------------------------------------------------------------------
 
-# The registry operations this module dispatches (core-owned rows).
-FUNCTIONS_READ = "db:contracts:urn:read_functions:1"
-GRANTS_READ = "db:contracts:urn:read_grants:1"
 NAMESPACE = "urn"
 CONTEXT_FIELD = "context"
 LAYER = "AUTHORIZATION"
@@ -148,7 +152,7 @@ class RpcExecutionModule(BaseModule):
     # A row that does not describe a dispatchable function is left out (and
     # so refused as UNKNOWN_TERM): the registry is a whitelist.
     grants: dict[str, tuple[set[str], set[str]]] = {}
-    for row in await self._rows(GRANTS_READ, context):
+    for row in await self._rows("db:contracts:urn:grant_read_all:1", context):
       key = str(row.get("key_guid") or "").upper()
       if not key:
         continue
@@ -157,10 +161,14 @@ class RpcExecutionModule(BaseModule):
         roles.add(str(row["ref_role_guid"]).upper())
       if row.get("ref_entitlement_guid"):
         entitlements.add(str(row["ref_entitlement_guid"]).upper())
+    offers: dict[str, tuple[set[str], str | None]] = {}
+    for row in await self._rows("db:contracts:urn:channel_read_all:1", context):
+      if row.get("key_guid") and row.get("ref_channel_enum_guid"):
+        offers.setdefault(str(row["key_guid"]).upper(), (set(), row.get("pub_notes")))[0].add(str(row["ref_channel_enum_guid"]).upper())
     functions: dict[str, RpcFunction] = {}
     duplicates: set[str] = set()
-    for row in await self._rows(FUNCTIONS_READ, context):
-      entry = self._entry(row, grants)
+    for row in await self._rows("db:contracts:urn:function_read_all:1", context):
+      entry = self._entry(row, grants, offers)
       if entry is None:
         continue
       if entry.urn in functions:
@@ -176,7 +184,7 @@ class RpcExecutionModule(BaseModule):
     else:
       logger.warning("No RPC functions loaded (empty registry or operation not found)")
 
-  def _entry(self, row: dict, grants: dict[str, tuple[set[str], set[str]]]) -> RpcFunction | None:
+  def _entry(self, row: dict, grants: dict[str, tuple[set[str], set[str]]], offers: dict[str, tuple[set[str], str | None]]) -> RpcFunction | None:
     names = ("pub_domain", "pub_subdomain", "pub_name", "pub_module", "pub_function", "key_guid")
     if not all(isinstance(row.get(n), str) and row.get(n) for n in names) or not isinstance(row.get("pub_version"), int):
       logger.error("RPC registry: a function row is incomplete; it is not dispatchable")
@@ -196,6 +204,7 @@ class RpcExecutionModule(BaseModule):
     output_model = row.get("pub_output_model")
     key = row["key_guid"].upper()
     roles, entitlements = grants.get(key, (set(), set()))
+    channels, notes = offers.get(key, (set(), None))
     return RpcFunction(
       key_guid=key,
       urn=urn,
@@ -206,10 +215,21 @@ class RpcExecutionModule(BaseModule):
       fields=tuple(fields[1:]),
       roles=tuple(sorted(roles)),
       entitlements=tuple(sorted(entitlements)),
+      channels=tuple(sorted(channels)),
+      notes=notes,
     )
 
   def registered(self, urn: str) -> bool:
     return isinstance(urn, str) and urn in self._functions
+
+  async def tools(self, context: SecurityContext) -> list[RpcTool]:
+    decoration = await self._security.resolve_decoration(context)
+    return [
+      RpcTool(name=entry.urn.removeprefix(NAMESPACE + ":").replace(":", "_"), urn=entry.urn, notes=entry.notes, fields=list(entry.fields))
+      for _, entry in sorted(self._functions.items())
+      if context.ref_channel_enum_guid.upper() in entry.channels
+      and self._security.evaluate(decoration, list(entry.roles), list(entry.entitlements)) is True
+    ]
 
   async def dispatch(self, session: SecurityContext, request: RpcRequest) -> RpcResponse:
     subject = request.urn if isinstance(request, RpcRequest) and isinstance(request.urn, str) else ""
@@ -264,6 +284,10 @@ class RpcExecutionModule(BaseModule):
     except AccessDenied as e:
       # Recorded by the layer that raised it; answered as is.
       logger.warning("RPC %r refused inside the function (%s): %s %s", subject, correlation, e.layer, e.reason)
+      return RpcResponse(ok=False, model=VOID, result=None, error=e.reason)
+    except ServiceUnavailable as e:
+      # Not a refusal: nothing is recorded.
+      logger.warning("RPC %r unavailable (%s): %s %s", subject, correlation, e.reason, e.subject)
       return RpcResponse(ok=False, model=VOID, result=None, error=e.reason)
     except Exception as e:
       logger.error("RPC %r failed (%s): %s", subject, correlation, type(e).__name__)
@@ -327,12 +351,10 @@ class RpcExecutionModule(BaseModule):
       return RpcResponse(ok=True, model=VOID, result=None, error=None)
     if entry.output_model is None:
       raise TypeError("the function returned a value and the registry names no output model")
-    if isinstance(result, BaseModel):
-      document = {"item": result.model_dump(mode="json")}
-    elif isinstance(result, list):
-      document = {"items": [self._plain(item) for item in result]}
+    if isinstance(result, list):
+      document = {"elements": [self._plain(element) for element in result]}
     else:
-      document = {"value": self._plain(result)}
+      document = {"element": self._plain(result)}
     return RpcResponse(ok=True, model=entry.output_model, result=json.dumps(document), error=None)
 
   def _plain(self, value):

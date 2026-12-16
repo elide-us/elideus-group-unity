@@ -1,13 +1,9 @@
 import logging
 
-from server.kernel import BaseProvider
+from . import BaseIdentityProvider
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
 
-class AppleIdentityProvider(BaseProvider):
-  async def connect(self):
-    pass
-
-  async def disconnect(self):
-    pass
+class AppleIdentityProvider(BaseIdentityProvider):
+  pass

@@ -1,168 +1,193 @@
 {
   "package": "test_widgets",
   "version": "1.0.0",
-  "schema": [
+  "rows": [
     {
-      "table": "contracts_db_tables",
+      "schema": "etg",
+      "table": "db_tables",
       "data": {
-        "key_guid": "BA389CD1-B111-5B31-AFD8-EA4B0C1F2A9F",
-        "pub_name": "test_widgets",
+        "key_guid": "DF9D9B88-E528-5B52-933A-2C957838BD00",
         "pub_schema": "dbo",
-        "pub_alias": "tw"
+        "pub_name": "test_widgets",
+        "pub_alias": "tw",
+        "pub_seed_element": 0
       }
     },
     {
-      "table": "contracts_db_columns",
+      "schema": "etg",
+      "table": "db_columns",
       "data": {
-        "key_guid": "6F7D599D-F84E-5DCA-A952-7D271281F26E",
-        "ref_table_guid": "BA389CD1-B111-5B31-AFD8-EA4B0C1F2A9F",
-        "ref_type_guid": "DF427A75-F5DE-5797-988A-F2FF40BD7FA5",
+        "key_guid": "07741023-6CAC-5F05-8218-AD1C7A16DE78",
+        "ref_table_guid": "DF9D9B88-E528-5B52-933A-2C957838BD00",
+        "ref_type_guid": "1BDC1401-59AB-5FE2-9611-A29BBADB5DFF",
         "pub_name": "key_guid",
         "pub_ordinal": 1,
-        "pub_is_nullable": 0,
+        "pub_is_nullable": false,
         "pub_default_value": null,
-        "pub_max_length": null
+        "pub_max_length": null,
+        "pub_exclude_element": false
       }
     },
     {
-      "table": "contracts_db_columns",
+      "schema": "etg",
+      "table": "db_columns",
       "data": {
-        "key_guid": "85EB4121-6F74-55CB-A2CF-1FB4B68E345F",
-        "ref_table_guid": "BA389CD1-B111-5B31-AFD8-EA4B0C1F2A9F",
-        "ref_type_guid": "8579BB4B-746B-5E4B-867B-BFB182D52110",
+        "key_guid": "F48A84F7-65E4-532C-AF6C-FFBFFACD4997",
+        "ref_table_guid": "DF9D9B88-E528-5B52-933A-2C957838BD00",
+        "ref_type_guid": "5F1D4397-6FDF-501F-8200-2C80F842C226",
         "pub_name": "pub_label",
         "pub_ordinal": 2,
-        "pub_is_nullable": 0,
+        "pub_is_nullable": false,
         "pub_default_value": null,
-        "pub_max_length": 64
+        "pub_max_length": 64,
+        "pub_exclude_element": false
       }
     },
     {
-      "table": "contracts_db_columns",
+      "schema": "etg",
+      "table": "db_columns",
       "data": {
-        "key_guid": "74C6261D-53DD-592B-8E61-9AFE96DA8F98",
-        "ref_table_guid": "BA389CD1-B111-5B31-AFD8-EA4B0C1F2A9F",
-        "ref_type_guid": "DF427A75-F5DE-5797-988A-F2FF40BD7FA5",
+        "key_guid": "6BA30379-D9E2-537E-AE71-1BF88AE57EBA",
+        "ref_table_guid": "DF9D9B88-E528-5B52-933A-2C957838BD00",
+        "ref_type_guid": "1BDC1401-59AB-5FE2-9611-A29BBADB5DFF",
         "pub_name": "ref_type_guid",
         "pub_ordinal": 3,
-        "pub_is_nullable": 0,
+        "pub_is_nullable": false,
         "pub_default_value": null,
-        "pub_max_length": null
+        "pub_max_length": null,
+        "pub_exclude_element": false
       }
     },
     {
-      "table": "contracts_db_columns",
+      "schema": "etg",
+      "table": "db_columns",
       "data": {
-        "key_guid": "6A80DEF3-BA5C-56BD-9D11-EA0CD99CA91B",
-        "ref_table_guid": "BA389CD1-B111-5B31-AFD8-EA4B0C1F2A9F",
-        "ref_type_guid": "0A301083-D3E1-5119-9ADB-09B47A1E00FA",
+        "key_guid": "78EBC35B-5E62-5355-A82B-BABB57D48B71",
+        "ref_table_guid": "DF9D9B88-E528-5B52-933A-2C957838BD00",
+        "ref_type_guid": "A79CB6FE-3061-5BE6-BF2A-FCE975BBB45B",
         "pub_name": "priv_created_on",
         "pub_ordinal": 4,
-        "pub_is_nullable": 0,
-        "pub_default_value": "SYSDATETIMEOFFSET()",
-        "pub_max_length": null
+        "pub_is_nullable": false,
+        "pub_default_value": "sysdatetimeoffset()",
+        "pub_max_length": null,
+        "pub_exclude_element": true
       }
     },
     {
-      "table": "contracts_db_columns",
+      "schema": "etg",
+      "table": "db_columns",
       "data": {
-        "key_guid": "20D2694E-0CE3-554F-88ED-61078363E2E3",
-        "ref_table_guid": "BA389CD1-B111-5B31-AFD8-EA4B0C1F2A9F",
-        "ref_type_guid": "0A301083-D3E1-5119-9ADB-09B47A1E00FA",
+        "key_guid": "EEEE2D96-D9B4-56F0-8A58-6CB7EFC873ED",
+        "ref_table_guid": "DF9D9B88-E528-5B52-933A-2C957838BD00",
+        "ref_type_guid": "A79CB6FE-3061-5BE6-BF2A-FCE975BBB45B",
         "pub_name": "priv_modified_on",
         "pub_ordinal": 5,
-        "pub_is_nullable": 0,
-        "pub_default_value": "SYSDATETIMEOFFSET()",
-        "pub_max_length": null
+        "pub_is_nullable": false,
+        "pub_default_value": "sysdatetimeoffset()",
+        "pub_max_length": null,
+        "pub_exclude_element": true
       }
     },
     {
-      "table": "contracts_db_constraints",
+      "schema": "etg",
+      "table": "db_constraints",
       "data": {
-        "key_guid": "B7627F7C-C631-5055-83D1-1E8187D0E22C",
-        "ref_table_guid": "BA389CD1-B111-5B31-AFD8-EA4B0C1F2A9F",
-        "ref_kind_enum_guid": "3426C194-B912-5F71-802F-566E2FF1E8FF",
+        "key_guid": "D7AA5D01-CD2E-5B2B-8CB8-A29BC1906089",
+        "ref_table_guid": "DF9D9B88-E528-5B52-933A-2C957838BD00",
+        "ref_kind_enum_guid": "D60F035F-4473-5D48-9D45-F94D782A2C21",
         "ref_referenced_table_guid": null,
         "pub_name": "PK_test_widgets",
-        "pub_expression": null
+        "pub_expression": null,
+        "pub_is_clustered": true,
+        "pub_delete_disposition": null
       }
     },
     {
-      "table": "contracts_db_constraints",
+      "schema": "etg",
+      "table": "db_constraints",
       "data": {
-        "key_guid": "86224CA3-F35E-5EB9-B645-4B8AD4155055",
-        "ref_table_guid": "BA389CD1-B111-5B31-AFD8-EA4B0C1F2A9F",
-        "ref_kind_enum_guid": "4D75333D-E472-5813-A03B-C0162671A00D",
+        "key_guid": "FB9EB987-6BDF-5148-AD6A-1C169CA1936A",
+        "ref_table_guid": "DF9D9B88-E528-5B52-933A-2C957838BD00",
+        "ref_kind_enum_guid": "7BEB7DFF-B25E-5437-B9D3-94FE6243812F",
         "ref_referenced_table_guid": null,
         "pub_name": "UQ_tw_label",
-        "pub_expression": null
+        "pub_expression": null,
+        "pub_is_clustered": false,
+        "pub_delete_disposition": null
       }
     },
     {
-      "table": "contracts_db_constraints",
+      "schema": "etg",
+      "table": "db_constraints",
       "data": {
-        "key_guid": "E7E80E9E-FB55-5E35-872C-7D686D45E5C5",
-        "ref_table_guid": "BA389CD1-B111-5B31-AFD8-EA4B0C1F2A9F",
-        "ref_kind_enum_guid": "B6ABA725-1FDB-5454-B164-DDBE11079598",
-        "ref_referenced_table_guid": "B7213805-2910-5427-A2BB-6B12CA1C15DF",
+        "key_guid": "83D7FDA1-898A-5FE8-8415-EC0803D07A5A",
+        "ref_table_guid": "DF9D9B88-E528-5B52-933A-2C957838BD00",
+        "ref_kind_enum_guid": "98DE9563-BBE5-5C69-A82A-CAC5A1D9B897",
+        "ref_referenced_table_guid": "2D1D0541-F901-541E-B64A-30883488D0B3",
         "pub_name": "FK_tw_type",
-        "pub_expression": null
+        "pub_expression": null,
+        "pub_is_clustered": false,
+        "pub_delete_disposition": 0
       }
     },
     {
-      "table": "contracts_db_constraint_columns",
+      "schema": "etg",
+      "table": "db_constraints_columns",
       "data": {
-        "key_guid": "3D060B66-DC8C-5DA9-987A-A3A637B51B00",
-        "ref_constraint_guid": "B7627F7C-C631-5055-83D1-1E8187D0E22C",
-        "ref_column_guid": "6F7D599D-F84E-5DCA-A952-7D271281F26E",
+        "key_guid": "98D790C1-1145-5A24-99A9-403E95FB3A88",
+        "ref_constraint_guid": "D7AA5D01-CD2E-5B2B-8CB8-A29BC1906089",
+        "ref_column_guid": "07741023-6CAC-5F05-8218-AD1C7A16DE78",
         "ref_referenced_column_guid": null,
         "pub_ordinal": 1
       }
     },
     {
-      "table": "contracts_db_constraint_columns",
+      "schema": "etg",
+      "table": "db_constraints_columns",
       "data": {
-        "key_guid": "556F5B45-4CC2-5F55-876E-CDF82AA82E4F",
-        "ref_constraint_guid": "86224CA3-F35E-5EB9-B645-4B8AD4155055",
-        "ref_column_guid": "85EB4121-6F74-55CB-A2CF-1FB4B68E345F",
+        "key_guid": "77F4B456-8D5D-5A99-82EF-7DEA291E2A65",
+        "ref_constraint_guid": "FB9EB987-6BDF-5148-AD6A-1C169CA1936A",
+        "ref_column_guid": "F48A84F7-65E4-532C-AF6C-FFBFFACD4997",
         "ref_referenced_column_guid": null,
         "pub_ordinal": 1
       }
     },
     {
-      "table": "contracts_db_constraint_columns",
+      "schema": "etg",
+      "table": "db_constraints_columns",
       "data": {
-        "key_guid": "F742231D-40DE-5BE1-BF62-7AEB577EA90D",
-        "ref_constraint_guid": "E7E80E9E-FB55-5E35-872C-7D686D45E5C5",
-        "ref_column_guid": "74C6261D-53DD-592B-8E61-9AFE96DA8F98",
-        "ref_referenced_column_guid": "342331DE-3D99-5422-BBE5-09F22583AE8E",
+        "key_guid": "3F93AD28-454E-541A-B848-1ECF2AE05CF2",
+        "ref_constraint_guid": "83D7FDA1-898A-5FE8-8415-EC0803D07A5A",
+        "ref_column_guid": "6BA30379-D9E2-537E-AE71-1BF88AE57EBA",
+        "ref_referenced_column_guid": "47EDDBBA-8CEE-524E-9BC4-B0AC3CC5CB84",
         "pub_ordinal": 1
       }
-    }
-  ],
-  "data": [
+    },
     {
+      "schema": "dbo",
       "table": "test_widgets",
       "data": {
         "key_guid": "FB83ED12-2E1E-58A5-922E-A6668C3C5D73",
         "pub_label": "alpha",
-        "ref_type_guid": "8579BB4B-746B-5E4B-867B-BFB182D52110"
+        "ref_type_guid": "5F1D4397-6FDF-501F-8200-2C80F842C226"
       }
     },
     {
+      "schema": "dbo",
       "table": "test_widgets",
       "data": {
         "key_guid": "0647FD88-9C13-5DCC-9C0E-A9B0713775E0",
         "pub_label": "beta",
-        "ref_type_guid": "DF427A75-F5DE-5797-988A-F2FF40BD7FA5"
+        "ref_type_guid": "1BDC1401-59AB-5FE2-9611-A29BBADB5DFF"
       }
     },
     {
+      "schema": "dbo",
       "table": "test_widgets",
       "data": {
         "key_guid": "4CC96D96-6B7B-53FF-A8C5-07BAF361756A",
         "pub_label": "gamma",
-        "ref_type_guid": "0A301083-D3E1-5119-9ADB-09B47A1E00FA"
+        "ref_type_guid": "A79CB6FE-3061-5BE6-BF2A-FCE975BBB45B"
       }
     }
   ]

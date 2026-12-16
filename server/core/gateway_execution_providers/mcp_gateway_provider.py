@@ -1,13 +1,133 @@
+import json
 import logging
+import uuid
+from typing import Awaitable, Callable
 
-from . import BaseGatewayProvider
+from fastapi import Request
+from fastapi.responses import JSONResponse, Response
+from mcp import types
+from mcp.server.lowlevel import Server
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.server.transport_security import TransportSecuritySettings
+
+from server.kernel import DATABASE_VERSION, SecurityContext
+from . import IoRequest, RouteRow
+from .rpc_gateway_provider import BEARER, FAILED, RPC_MODEL, STATUS, RpcGatewayProvider
+from ..rpc_execution_module import RpcRequest, RpcResponse
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
+# ----------------------------------------------------------------------------
+# McpGatewayProvider
+# ----------------------------------------------------------------------------
+# The MCP channel of the IoGateway: the RPC channel behind another protocol.
+# handle() is the RPC provider's, with a resolver of its own (the account an
+# MCP access token speaks for, in a context on channel MCP).
+#
+#   post_mcp(Request) -> Response, the channel's address: POST /mcp.
+#     urn:auth:mcp:tools:1 is dispatched first, on every request: its two
+#     gates are the MCP gate, and its result is what the caller may call. A
+#     refusal is answered here: 401 names the protected-resource document,
+#     which is how a client finds where to sign in. What passes is handed to
+#     the MCP library, unwrapped: its protocol, on our address.
+#   A tool call is one more dispatch, of that tool's URN. A name that was not
+#   offered never reaches RPC.
+#
+# Stateless, answered as JSON: no session outlives a request, and no answer
+# is written to the log the way the library's streams are. McpGatewayWorker
+# holds the library's loop (sessions).
+# ----------------------------------------------------------------------------
 
-class McpGatewayProvider(BaseGatewayProvider):
-  async def connect(self):
-    pass
+MCP_CHANNEL = "mcp"
+SERVER_NAME = "TheOracleMCP"
+PROTECTED_RESOURCE = "oauth_protected_resource"
 
-  async def disconnect(self):
-    pass
+
+class McpResponse(Response):
+  # The route's answer is the library's to write on the open connection.
+  def __init__(self, sessions: StreamableHTTPSessionManager):
+    self._sessions = sessions
+    self.background = None
+
+  async def __call__(self, scope, receive, send) -> None:
+    await self._sessions.handle_request(scope, receive, send)
+
+
+class McpGatewayProvider(RpcGatewayProvider):
+  def __init__(
+    self,
+    dispatch: Callable[[SecurityContext, RpcRequest], Awaitable[RpcResponse]],
+    session: Callable[[], SecurityContext | None],
+    resolve: Callable[[str], Awaitable[SecurityContext]],
+    refuse: Callable[[str, str, str], Awaitable[None]],
+    issuer: str,
+    address: Callable[[str], RouteRow],
+  ):
+    super().__init__(dispatch, session, resolve, refuse)
+    self._issuer = issuer
+    self._address = address
+    self._server = Server(SERVER_NAME, version=DATABASE_VERSION)
+    self._server.list_tools()(self._list_tools)
+    # RPC checks the arguments; the library's own check would read a cache shared by every caller.
+    self._server.call_tool(validate_input=False)(self._call_tool)
+    self.sessions = StreamableHTTPSessionManager(
+      self._server,
+      json_response=True,
+      stateless=True,
+      security_settings=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[issuer.partition("://")[2]],
+        allowed_origins=[issuer],
+      ),
+    )
+
+  async def post_mcp(self, http_request: Request) -> Response:
+    correlation_key = str(uuid.uuid4()).upper()
+    authorization = http_request.headers.get("authorization")
+    credential = None
+    if authorization is not None:
+      credential = authorization[len(BEARER):] if authorization.startswith(BEARER) else authorization
+    try:
+      response = await self.handle(self._request("urn:auth:mcp:tools:1", {}, correlation_key, credential))
+      if response.ok:
+        http_request.state.tools = json.loads(response.result)["elements"]
+        http_request.state.credential = credential
+        return McpResponse(self.sessions)
+    except Exception as e:
+      logger.error("POST /mcp failed (%s): %s", correlation_key, type(e).__name__)
+      return JSONResponse(status_code=500, content={"error": FAILED})
+    # With no token, a missing grant means: sign in first.
+    status = 401 if credential is None and response.error == "NO_GRANT" else STATUS.get(response.error, 500)
+    headers = None
+    if status == 401:
+      challenge = 'resource_metadata="%s%s"' % (self._issuer, self._address(PROTECTED_RESOURCE).pub_path)
+      headers = {"WWW-Authenticate": "Bearer %s%s" % ("" if credential is None else 'error="invalid_token", ', challenge)}
+    return JSONResponse(status_code=status, content={"error": response.error}, headers=headers)
+
+  async def _list_tools(self) -> list[types.Tool]:
+    return [
+      types.Tool(name=tool["name"], description=tool["notes"], inputSchema={
+        "type": "object",
+        "properties": {field: {} for field in tool["fields"]},
+        "required": tool["fields"],
+        "additionalProperties": False,
+      })
+      for tool in self._server.request_context.request.state.tools
+    ]
+
+  async def _call_tool(self, name: str, arguments: dict) -> types.CallToolResult:
+    state = self._server.request_context.request.state
+    tool = next((tool for tool in state.tools if tool["name"] == name), None)
+    if tool is None:
+      logger.warning("MCP tool %r is not offered to the caller", name[:128])
+      return self._result("UNKNOWN_TERM", True)
+    response = await self.handle(self._request(tool["urn"], arguments, str(uuid.uuid4()).upper(), state.credential))
+    if not response.ok:
+      return self._result(response.error, True)
+    return self._result(response.result if response.result is not None else "null", False)
+
+  def _request(self, urn: str, params: dict, correlation_key: str, credential: str | None) -> IoRequest:
+    return IoRequest(channel=MCP_CHANNEL, operation=urn, model=RPC_MODEL, params=json.dumps(params), correlation_key=correlation_key, credential=credential)
+
+  def _result(self, text: str, is_error: bool) -> types.CallToolResult:
+    return types.CallToolResult(content=[types.TextContent(type="text", text=text)], isError=is_error)

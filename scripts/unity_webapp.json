@@ -1,0 +1,66 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "appName": { "type": "string", "defaultValue": "elideus-group-unity" },
+    "imageTag": { "type": "string", "defaultValue": "prime" },
+    "registryResourceGroup": { "type": "string", "defaultValue": "[resourceGroup().name]" }
+  },
+  "variables": {
+    "acrId": "[resourceId(parameters('registryResourceGroup'), 'Microsoft.ContainerRegistry/registries', 'elideus')]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Web/sites",
+      "apiVersion": "2025-03-01",
+      "name": "[parameters('appName')]",
+      "location": "West US",
+      "kind": "app,linux,container",
+      "properties": {
+        "serverFarmId": "[resourceId('Microsoft.Web/serverfarms', 'ASP-DefaultResourceGroupWUS-b548')]",
+        "reserved": true,
+        "httpsOnly": true,
+        "clientAffinityEnabled": false,
+        "publicNetworkAccess": "Enabled",
+        "virtualNetworkSubnetId": "[resourceId('Microsoft.Network/virtualNetworks/subnets', 'teg-webapp-mssql', 'default')]",
+        "outboundVnetRouting": {
+          "allTraffic": false,
+          "applicationTraffic": true,
+          "contentShareTraffic": false,
+          "imagePullTraffic": false,
+          "backupRestoreTraffic": false
+        },
+        "siteConfig": {
+          "numberOfWorkers": 1,
+          "linuxFxVersion": "[concat('DOCKER|elideus.azurecr.io/elideus/', parameters('appName'), ':', parameters('imageTag'))]",
+          "acrUseManagedIdentityCreds": false,
+          "alwaysOn": true,
+          "minTlsVersion": "1.2",
+          "scmMinTlsVersion": "1.2",
+          "ftpsState": "FtpsOnly",
+          "appSettings": [
+            { "name": "WEBSITES_PORT", "value": "8000" },
+            { "name": "WEBSITES_ENABLE_APP_SERVICE_STORAGE", "value": "false" },
+            { "name": "DOCKER_REGISTRY_SERVER_URL", "value": "https://elideus.azurecr.io" },
+            { "name": "DOCKER_REGISTRY_SERVER_USERNAME", "value": "[listCredentials(variables('acrId'), '2023-07-01').username]" },
+            { "name": "DOCKER_REGISTRY_SERVER_PASSWORD", "value": "[listCredentials(variables('acrId'), '2023-07-01').passwords[0].value]" }
+          ]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Web/sites/basicPublishingCredentialsPolicies",
+      "apiVersion": "2025-03-01",
+      "name": "[concat(parameters('appName'), '/ftp')]",
+      "dependsOn": [ "[resourceId('Microsoft.Web/sites', parameters('appName'))]" ],
+      "properties": { "allow": false }
+    },
+    {
+      "type": "Microsoft.Web/sites/basicPublishingCredentialsPolicies",
+      "apiVersion": "2025-03-01",
+      "name": "[concat(parameters('appName'), '/scm')]",
+      "dependsOn": [ "[resourceId('Microsoft.Web/sites', parameters('appName'))]" ],
+      "properties": { "allow": true }
+    }
+  ]
+}

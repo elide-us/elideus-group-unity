@@ -20,8 +20,6 @@ class DBRequest:
   params: dict[str, Any]
   context: SecurityContext
 
-# The denial this gate writes before it raises (a kernel-owned bootstrap row).
-DENIALS_CREATE = "db:security:denials:create:1"
 # pub_subject is NVARCHAR(256).
 SUBJECT_LENGTH = 256
 
@@ -38,17 +36,14 @@ def _subject(value: object) -> str:
 # Named-operation dispatch over the execution layer.
 #
 # Callers submit a `DBRequest(op, params, context)` — `op` is the operation's
-# URN, db:<domain>:<subdomain>:<function>:<version>; `params` is a dict whose
+# name, db:<domain>:<subdomain>:<function>:<version>; `params` is a dict whose
 # values are bound positionally to the resolved SQL; `context` is the
 # SecurityContext the statement runs under. The module looks the
 # op name up in an in-memory cache and dispatches the cached SQL through
-# `DatabaseExecutionModule`. On cache miss the row is lazy-loaded by seeking
-# the URN registry by the five segments: namespace, domain and subdomain are
-# vocabulary rows (etg.contracts_urn_namespaces, _domains, _subdomains, each
-# unique on name) and the function row (etg.contracts_urn_functions) composes
-# them with its own name and version; the operation row
-# (etg.contracts_db_operations) hangs off the function row by
-# ref_function_guid. The string is composed from the rows, never stored.
+# `DatabaseExecutionModule`. On cache miss the row is lazy-loaded from the
+# registry of database operations (etg.db_operations) by its name,
+# pub_op. That registry is the database's own: it shares no table with the
+# RPC registry and carries no role or entitlement.
 #
 # The SQL text itself is chosen per active provider — the startup match on
 # SQL_PROVIDER fixes `_query_column` to one of `pub_query_mssql`,
@@ -63,7 +58,7 @@ def _subject(value: object) -> str:
 # -- The operations gate -----------------------------------------------------
 # A request whose context is not a SecurityContext is refused before the op
 # is resolved: a denial row (ACCESS, NO_CONTEXT, subject the op) is written
-# FIRST through db:security:denials:create:1 under the kernel context, then
+# FIRST through db:system:security:denial_create:1 under the kernel context, then
 # AccessDenied is raised. If the denial write fails it is logged and the
 # refusal still raises. The same writer is handed to the executor at startup
 # (on_refuse), so the execution gate records its refusals without reaching
@@ -94,13 +89,13 @@ def _subject(value: object) -> str:
 #     participant Cache as registry cache
 #     participant Exec as DatabaseExecutionModule
 #
-#     Caller->>Ops: query(DBRequest("db:security:roles:read_all:1", {}, context))
+#     Caller->>Ops: query(DBRequest("db:service:security:role_read_all:1", {}, context))
 #     Ops->>Ops: gate: context is a SecurityContext
-#     Ops->>Cache: lookup by URN
+#     Ops->>Cache: lookup by name
 #     alt cache hit
 #       Cache-->>Ops: {query: "..."}
 #     else cache miss
-#       Ops->>Exec: query(lookup_sql, segments, kernel context)
+#       Ops->>Exec: query(lookup_sql, name, kernel context)
 #       Exec-->>Ops: {query: "..."}
 #       Ops->>Cache: store
 #     end
@@ -143,15 +138,11 @@ class DatabaseOperationsModule(BaseModule):
 
     bootstrap_sql = f"""
       SELECT
-        CONCAT([cun].[pub_name], N':', [cud].[pub_name], N':', [cus].[pub_name], N':', [cuf].[pub_name], N':', [cuf].[pub_version]) AS [pub_urn],
-        [cdo].[{self._query_column}]
-      FROM [etg].[contracts_db_operations] AS [cdo]
-      JOIN [etg].[contracts_urn_functions] AS [cuf] ON [cuf].[key_guid] = [cdo].[ref_function_guid]
-      JOIN [etg].[contracts_urn_namespaces] AS [cun] ON [cun].[key_guid] = [cuf].[ref_namespace_guid]
-      JOIN [etg].[contracts_urn_domains] AS [cud] ON [cud].[key_guid] = [cuf].[ref_domain_guid]
-      JOIN [etg].[contracts_urn_subdomains] AS [cus] ON [cus].[key_guid] = [cuf].[ref_subdomain_guid]
-      WHERE [cdo].[pub_bootstrap_element] = 1
-        AND [cdo].[{self._query_column}] IS NOT NULL
+        [do].[pub_op],
+        [do].[{self._query_column}]
+      FROM [etg].[db_operations] AS [do]
+      WHERE [do].[pub_bootstrap_element] = 1
+        AND [do].[{self._query_column}] IS NOT NULL
       FOR JSON PATH;
     """
     raw = await self._db.query(bootstrap_sql, None, self._kernel)
@@ -162,7 +153,7 @@ class DatabaseOperationsModule(BaseModule):
 
     ops = raw if isinstance(raw, list) else [raw]
     for entry in ops:
-      self._registry[entry["pub_urn"]] = entry[self._query_column]
+      self._registry[entry["pub_op"]] = entry[self._query_column]
 
     logger.info("Loaded %d operations", len(self._registry))
     self.raise_ready()
@@ -177,29 +168,16 @@ class DatabaseOperationsModule(BaseModule):
     self._registry.clear()
 
   async def _load_op(self, op: str) -> str | None:
-    # The URN's five segments seek the registry; a segment with no row makes the op unknown.
-    segments = op.split(":")
-    if len(segments) != 5 or not segments[4].isdigit():
-      logger.error("Op '%s' is not a <namespace>:<domain>:<subdomain>:<function>:<version> URN", op)
-      return None
-    namespace, domain, subdomain, function, version = segments
+    # The operation's own name seeks its row; a name with no row is unknown.
     sql = f"""
       SELECT
-        [cdo].[{self._query_column}]
-      FROM [etg].[contracts_db_operations] AS [cdo]
-      JOIN [etg].[contracts_urn_functions] AS [cuf] ON [cuf].[key_guid] = [cdo].[ref_function_guid]
-      JOIN [etg].[contracts_urn_namespaces] AS [cun] ON [cun].[key_guid] = [cuf].[ref_namespace_guid]
-      JOIN [etg].[contracts_urn_domains] AS [cud] ON [cud].[key_guid] = [cuf].[ref_domain_guid]
-      JOIN [etg].[contracts_urn_subdomains] AS [cus] ON [cus].[key_guid] = [cuf].[ref_subdomain_guid]
-      WHERE [cun].[pub_name] = ?
-        AND [cud].[pub_name] = ?
-        AND [cus].[pub_name] = ?
-        AND [cuf].[pub_name] = ?
-        AND [cuf].[pub_version] = ?
-        AND [cdo].[{self._query_column}] IS NOT NULL
+        [do].[{self._query_column}]
+      FROM [etg].[db_operations] AS [do]
+      WHERE [do].[pub_op] = ?
+        AND [do].[{self._query_column}] IS NOT NULL
       FOR JSON PATH, WITHOUT_ARRAY_WRAPPER;
     """
-    raw = await self._db.query(sql, (namespace, domain, subdomain, function, int(version)), self._kernel)
+    raw = await self._db.query(sql, (op,), self._kernel)
     if raw is None:
       logger.error("Unable to load op '%s'", op)
       return None
@@ -252,22 +230,22 @@ class DatabaseOperationsModule(BaseModule):
     # through the gate, so a refusal cannot recurse.
     if self._kernel is None or self._namespace is None:
       raise RuntimeError("no kernel context: the module has not started")
-    sql = await self._resolve(DENIALS_CREATE)
+    sql = await self._resolve("db:system:security:denial_create:1")
     if sql is None:
-      raise RuntimeError("%s is not resolvable" % DENIALS_CREATE)
+      raise RuntimeError("db:system:security:denial_create:1 is not resolvable")
     # Parameter order is the operation's input model order.
     params = (
       str(uuid.uuid4()).upper(),
       None,
       self._kernel.key_guid,
-      deterministic_guid(self._namespace, "contracts_primitives_enums", "security_layer.ACCESS"),
-      deterministic_guid(self._namespace, "contracts_primitives_enums", "denial_reason.NO_CONTEXT"),
+      deterministic_guid(self._namespace, "primitives_enums", "security_layer.ACCESS"),
+      deterministic_guid(self._namespace, "primitives_enums", "denial_reason.NO_CONTEXT"),
       self._kernel.ref_host_guid,
       subject,
     )
     affected = await self._db.execute(sql, params, self._kernel)
     if affected != 1:
-      raise RuntimeError("%s affected %s rows, expected 1" % (DENIALS_CREATE, affected))
+      raise RuntimeError("%s affected %s rows, expected 1" % ("db:system:security:denial_create:1", affected))
 
   def flush(self):
     self._registry.clear()

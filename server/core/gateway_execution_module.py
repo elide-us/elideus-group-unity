@@ -3,14 +3,17 @@ import logging
 import uuid
 
 from fastapi import FastAPI
+from fastapi.routing import APIRoute
+from pydantic import ValidationError
 
 from server.kernel import BaseModule, SecurityContext, kernel_context
-from server.kernel.database_operations_module import DatabaseOperationsModule
+from server.kernel.database_operations_module import DatabaseOperationsModule, DBRequest
 from server.kernel.environment_variables_module import EnvironmentVariablesModule
 from server.kernel.kernel_configuration_module import KernelConfigurationModule
 from server.kernel.kernel_security_operations_module import KernelSecurityOperationsModule
-from server.helpers import deterministic_guid, discover_classes
-from .gateway_execution_providers import BaseGatewayProvider, BaseGatewayWorker, IoRequest, IoResponse
+from server.helpers import deterministic_guid, discover_classes, snake_to_pascal
+from .gateway_execution_providers import BaseGatewayProvider, BaseGatewayWorker, IoRequest, IoResponse, RouteRow
+from .auth_operations_module import AuthOperationsModule
 from .rpc_operations_module import RpcOperationsModule
 from .workflow_operations_module import WorkflowOperationsModule
 from .discord_operations_module import DiscordOperationsModule
@@ -25,25 +28,47 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # every crossing of the application boundary passes through, in or out. Owns
 # the gateway providers (one <channel>_gateway_provider per external thing),
 # keyed by channel (the provider's stem: 'discord' for
-# discord_gateway_provider) and the Discord outbound worker. The guild
+# discord_gateway_provider) and their workers. The guild
 # registry (system_discord_guilds) is the Discord component's: the sync hands
 # the client's guild list to DiscordOperationsModule (Aaron 2026-11-03).
 # Security is not a provider and is not here.
 #
-# Two channels are built: Discord (outbound, and the guild registry) and RPC
-# (inbound). Every other provider is a stub; a dispatch to a stub raises from
-# the base handle(), a send to one raises here: never a silent no-op.
+# Four channels are built: Discord (outbound, and the guild registry), RPC,
+# OAuth and MCP (inbound). Every other provider is a stub; a dispatch to a
+# stub raises from the base handle(), a send to one raises here: never a
+# silent no-op.
 #
 # The RPC channel: on seal the gateway mints ONE anonymous session context
 # (KernelSecurityOperationsModule.mint: no parent, actor and principal the
-# anonymous account system_users:anonymous by formula, channel RPC, sealed).
+# anonymous account system_accounts_users:anonymous by formula, channel RPC, sealed).
 # It lives in memory: every anonymous request runs under it and nothing is
 # written for it unless a refusal is recorded under it.
 # The RPC provider is constructed with RpcOperationsModule.dispatch, a getter
-# for that session (None before seal and from unseal on) and the gateway's
-# denial writer; it refuses a request that presents a credential (IDENTITY,
-# NO_IDENTITY) and dispatches everything else under the session. The gateway
-# decides nothing else: every other gate is RPC's.
+# for that session (None before seal and from unseal on), the credential
+# resolver and the gateway's denial writer. A request with a bearer runs
+# under a context built in memory for the account Auth resolves it to (no
+# parent, actor and principal the account, channel RPC, sealed); a bearer
+# Auth refuses is refused here (IDENTITY, Auth's reason) and never treated
+# as anonymous. Everything else runs under the session. The gateway decides
+# nothing else: every other gate is RPC's.
+#
+# The OAuth channel only proxies: each of its addresses becomes one request on
+# the RPC channel, to the urn function its row names. The MCP channel is
+# constructed as the RPC channel is, with a resolver that accepts an MCP
+# access token alone and builds the context on channel MCP.
+#
+# The server's addresses are the gateway's: each is a row of etg.http_routes
+# naming the module that owns it and the function that answers, and the row
+# is the only place its path, methods and name are written. At startup the
+# executor reads them (db:contracts:http:route_read_all:1, in ordinal order)
+# and binds every row whose module is one of its providers to that provider's
+# method on the app; then the app's whole route list must equal the rows, in
+# order, by path, name, methods, module and function. A row that is not a
+# ROUTE, a row with no method, a path and method declared twice, a function
+# that is missing or private, a proxied address whose urn function RPC does
+# not have, or any difference stops the boot. An address is
+# bound from startup and opens at seal like any channel: it refuses until the
+# session exists.
 #
 # The guild registry is kept by a WORKFLOW, never by a direct call: the
 # discord_guild_sync definition's one step is urn:system:discord:sync_guilds:1
@@ -56,8 +81,8 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #   startup()    construct the providers with their configuration and the
 #                bot token (the RPC provider with the dispatch callable, the
 #                session getter and the denial writer), set the Discord guild
-#                callbacks, and start the worker (it waits for the seal); no
-#                Discord connection
+#                callbacks, bind the addresses, and start the workers (the
+#                Discord one waits for the seal); no Discord connection
 #   on_seal()    mint the anonymous RPC session; connect Discord (a provider
 #                that cannot connect raises and stops the seal), then declare
 #                discord_guild_sync under the kernel context. The seal
@@ -65,7 +90,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #                pass finds Discord connected.
 #   on_unseal()  drop the RPC session (every inbound request is refused from
 #                here on), mark the gateway draining (send() refuses from here
-#                on), stop the worker, drain what is queued best-effort
+#                on), stop the workers, drain what is queued best-effort
 #                through the same pass the worker runs, disconnect
 #   shutdown()   teardown
 #
@@ -83,13 +108,15 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #                                        caller's context (the workflow run's)
 #
 # -- Dependencies ------------------------------------------------------------
-#   DatabaseOperationsModule
+#   DatabaseOperationsModule (the address rows)
 #   EnvironmentVariablesModule (DISCORD_SECRET = the bot token; never logged,
 #   never a row. NS_HASH and the hostname = the kernel context and the
-#   anonymous account key)
+#   anonymous account key. OAUTH_ISSUER = the address MCP clients connect to)
 #   KernelConfigurationModule (the discord_* configuration rows)
-#   KernelSecurityOperationsModule (mints the session, writes the gateway's
-#   denials)
+#   KernelSecurityOperationsModule (mints the session and the bearer
+#   contexts, writes the gateway's denials)
+#   AuthOperationsModule (resolve_bearer, resolve_access_token: the account a
+#   bearer or an MCP access token speaks for)
 #   RpcOperationsModule (the RPC provider's dispatch)
 #   WorkflowOperationsModule (declares discord_guild_sync)
 #   DiscordOperationsModule (the guild registry)
@@ -99,10 +126,14 @@ logger = logging.getLogger(__name__.split('.')[-1])
 CHANNEL_SUFFIX = "_gateway_provider"
 DISCORD = "discord"
 RPC = "rpc"
+OAUTH = "oauth"
+MCP = "mcp"
 # The session the RPC channel dispatches under: the anonymous account, by formula.
 ANONYMOUS = "anonymous"
 SESSION_CHANNEL = "RPC"
+MCP_SESSION_CHANNEL = "MCP"
 WORKER = "discord_gateway_worker"
+MCP_WORKER = "mcp_gateway_worker"
 SECRET = "DISCORD_SECRET"
 # The Discord channel's tunables live in system configuration, not in code. The
 # send interval is also the worker's cadence on an empty queue: sends are
@@ -115,6 +146,8 @@ RATE_LIMIT_DELAY_KEY = "discord_rate_limit_delay_seconds"
 MAX_LENGTH_KEY = "discord_message_max_length"
 # The workflow definition that keeps the Discord guild registry in line with the client.
 GUILD_SYNC = "discord_guild_sync"
+# The one route_kind member the gateway binds.
+ROUTE_KIND = "ROUTE"
 
 
 class GatewayExecutionModule(BaseModule):
@@ -124,9 +157,12 @@ class GatewayExecutionModule(BaseModule):
     self._workflow: WorkflowOperationsModule | None = None
     self._providers: dict[str, BaseGatewayProvider] = {}
     self._worker: BaseGatewayWorker | None = None
+    self._mcp_worker: BaseGatewayWorker | None = None
+    self._addresses: dict[str, RouteRow] = {}
     self._queue: asyncio.Queue | None = None
     self._discord: DiscordOperationsModule | None = None
     self._rpc: RpcOperationsModule | None = None
+    self._auth: AuthOperationsModule | None = None
     self._kernel_security: KernelSecurityOperationsModule | None = None
     self._namespace: uuid.UUID | None = None
     self._kernel: SecurityContext | None = None
@@ -150,6 +186,8 @@ class GatewayExecutionModule(BaseModule):
     await self._kernel_security.await_ready()
     self._rpc = self.get_module(RpcOperationsModule)
     await self._rpc.await_ready()
+    self._auth = self.get_module(AuthOperationsModule)
+    await self._auth.await_ready()
     self._namespace = uuid.UUID(env.get("NS_HASH"))
     self._kernel = kernel_context(self._namespace, env.get_hostname())
     token = env.get(SECRET)
@@ -175,14 +213,79 @@ class GatewayExecutionModule(BaseModule):
         self._providers[channel].on_guild_join = self._declare_guild_sync
         self._providers[channel].on_guild_remove = self._declare_guild_sync
       elif channel == RPC:
-        self._providers[channel] = provider(self._rpc.dispatch, self._session_context, self._refuse)
+        self._providers[channel] = provider(self._rpc.dispatch, self._session_context, self._resolve_credential, self._refuse)
+      elif channel == OAUTH:
+        self._providers[channel] = provider(self.dispatch, self._address)
+      elif channel == MCP:
+        self._providers[channel] = provider(
+          self._rpc.dispatch,
+          self._session_context,
+          self._resolve_access_token,
+          self._refuse,
+          env.get("OAUTH_ISSUER"),
+          self._address,
+        )
       else:
         self._providers[channel] = provider()
     self._queue = asyncio.Queue()
     logger.info("Gateway channels: %s", ", ".join(sorted(self._providers)))
+    await self._bind_addresses()
     self._worker = workers[WORKER](self, int(configuration.get(SEND_INTERVAL_KEY)))
     await self._worker.start()
+    self._mcp_worker = workers[MCP_WORKER](self._providers[MCP].sessions)
+    await self._mcp_worker.start()
     self.raise_ready()
+
+  async def _bind_addresses(self) -> None:
+    raw = await self._database.query(DBRequest("db:contracts:http:route_read_all:1", {}, self._kernel))
+    try:
+      rows = [RouteRow.model_validate(row) for row in ([] if raw is None else raw if isinstance(raw, list) else [raw])]
+    except ValidationError as e:
+      raise RuntimeError("db:contracts:http:route_read_all:1 returned a row that is not a RouteRow: %s" % e.errors(include_url=False))
+    if not rows:
+      raise RuntimeError("db:contracts:http:route_read_all:1 returned no rows: the server's addresses cannot be bound")
+    owners = {type(provider).__name__: provider for provider in self._providers.values()}
+    claimed: set[tuple[str, str]] = set()
+    bound = 0
+    for row in rows:
+      if row.pub_kind != ROUTE_KIND:
+        raise RuntimeError("address %s is a %s: the gateway binds %s only" % (row.pub_name, row.pub_kind, ROUTE_KIND))
+      if not row.pub_methods:
+        # A function route with no method would answer every method.
+        raise RuntimeError("address %s declares no method" % row.pub_name)
+      for method in row.pub_methods:
+        if (row.pub_path, method) in claimed:
+          raise RuntimeError("address %s declares %s %s, which another address already declares" % (row.pub_name, method, row.pub_path))
+        claimed.add((row.pub_path, method))
+      provider = owners.get(row.pub_module)
+      if provider is None:
+        # Not a channel's address: it must already be on the app, compared below.
+        continue
+      function = row.pub_function
+      if not function:
+        raise RuntimeError("address %s has no function of %s: its function link is missing or names another module's function" % (row.pub_name, row.pub_module))
+      handler = getattr(provider, function, None) if not function.startswith("_") else None
+      if not callable(handler):
+        raise RuntimeError("address %s names %s.%s, which is not a public function of that provider" % (row.pub_name, row.pub_module, function))
+      if (row.pub_urn is not None or provider is self._providers.get(OAUTH)) and not self._rpc.registered(row.pub_urn):
+        raise RuntimeError("address %s proxies to %s, which RPC does not have" % (row.pub_name, row.pub_urn))
+      self.app.add_api_route(row.pub_path, handler, methods=list(row.pub_methods), name=row.pub_name)
+      bound += 1
+    routes = list(self.app.routes)
+    if len(routes) != len(rows):
+      raise RuntimeError("the server answers %d addresses and %d are declared" % (len(routes), len(rows)))
+    for route, row in zip(routes, rows):
+      if not isinstance(route, APIRoute):
+        raise RuntimeError("address %d (%s): the server has a %s at that place, not a function route" % (row.pub_ordinal, row.pub_name, type(route).__name__))
+      endpoint = route.endpoint
+      owner = getattr(endpoint, "__self__", None)
+      module = type(owner).__name__ if owner is not None else snake_to_pascal(str(getattr(endpoint, "__module__", "")).rsplit(".", 1)[-1])
+      answered = (route.path, route.name, sorted(route.methods or ()), module, getattr(endpoint, "__name__", None))
+      declared = (row.pub_path, row.pub_name, sorted(row.pub_methods), row.pub_module, row.pub_function)
+      if answered != declared:
+        raise RuntimeError("address %d (%s) is declared as %s and the server answers %s" % (row.pub_ordinal, row.pub_name, declared, answered))
+    self._addresses = {row.pub_name: row for row in rows}
+    logger.info("addresses - %d declared, %d bound to their providers, every one answered as declared", len(rows), bound)
 
   async def dispatch(self, io_request: IoRequest) -> IoResponse:
     return await self._channel(io_request.channel).handle(io_request)
@@ -216,6 +319,20 @@ class GatewayExecutionModule(BaseModule):
   def _session_context(self) -> SecurityContext | None:
     return self._session
 
+  async def _resolve_credential(self, credential: str) -> SecurityContext:
+    # The account a bearer speaks for, in a context built in memory for this
+    # request: nothing is written. Auth raises CredentialRefused for a bearer
+    # that does not prove a live session.
+    account = await self._auth.resolve_bearer(credential)
+    return self._kernel_security.mint(None, account, account, SESSION_CHANNEL, True)
+
+  async def _resolve_access_token(self, credential: str) -> SecurityContext:
+    account = await self._auth.resolve_access_token(credential)
+    return self._kernel_security.mint(None, account, account, MCP_SESSION_CHANNEL, True)
+
+  def _address(self, name: str) -> RouteRow:
+    return self._addresses[name]
+
   async def _refuse(self, layer: str, reason: str, subject: str) -> None:
     # The gateway's denial row: under the session, or under the kernel context
     # when no session exists. deny() logs its own write failure; nothing raises.
@@ -237,7 +354,7 @@ class GatewayExecutionModule(BaseModule):
     # The one anonymous session the RPC channel dispatches under: carried in
     # memory, nothing written. A mint that fails raises and stops the seal:
     # no session is supplied instead.
-    anonymous = deterministic_guid(self._namespace, "system_users", ANONYMOUS)
+    anonymous = deterministic_guid(self._namespace, "system_accounts_users", ANONYMOUS)
     self._session = self._kernel_security.mint(None, anonymous, anonymous, SESSION_CHANNEL, True)
     logger.info("RPC session context minted")
     # A provider that cannot connect raises here and stops the seal.
@@ -251,6 +368,8 @@ class GatewayExecutionModule(BaseModule):
     self._draining = True
     if self._worker is not None:
       await self._worker.stop()
+    if self._mcp_worker is not None:
+      await self._mcp_worker.stop()
     discord = self._providers.get(DISCORD)
     if discord is None:
       return
@@ -268,12 +387,15 @@ class GatewayExecutionModule(BaseModule):
 
   async def shutdown(self):
     self._worker = None
+    self._mcp_worker = None
+    self._addresses = {}
     self._queue = None
     self._providers.clear()
     self._session = None
     self._kernel = None
     self._namespace = None
     self._rpc = None
+    self._auth = None
     self._kernel_security = None
     self._discord = None
     self._workflow = None

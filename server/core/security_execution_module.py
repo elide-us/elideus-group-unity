@@ -14,16 +14,11 @@ from .entitlements_operations_module import EntitlementsOperationsModule
 logger = logging.getLogger(__name__.split('.')[-1])
 
 # ----------------------------------------------------------------------------
-# Decoration: what one account holds, resolved for one unit of work.
-# ----------------------------------------------------------------------------
-# ref_user_guid is the account (the context's actor); roles are role
-# key_guids with every group expanded to the roles it contains; entitlements
-# are entitlement key_guids. Upper-case GUIDs. Built per unit of work from the
-# active grant rows and never cached: a verdict is never carried across
-# requests.
+# SecurityContextDecoration (future model): Defined here as a stub until the Setup package
+# generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
-class Decoration(BaseModel):
+class SecurityContextDecoration(BaseModel):
   ref_user_guid: str
   roles: list[str]
   entitlements: list[str]
@@ -33,7 +28,7 @@ class Decoration(BaseModel):
 # SecurityExecutionModule
 # ----------------------------------------------------------------------------
 # Executor (Execution) for the Security subsystem: owns the roles catalogue
-# (service_security_roles) and its nested groups (service_security_role_groups),
+# (service_security_roles) and its nested groups (service_security_roles_groups),
 # resolves an account's decoration and evaluates it. Security has no provider
 # layer: it has no external client and never leaves the application, so this
 # module dispatches the registry operations itself through
@@ -47,7 +42,7 @@ class Decoration(BaseModel):
 # a role that is a group grants every role it contains, transitively.
 #
 # A group is a role that contains other roles. Membership is a role-to-role
-# row keyed 'service_security_role_groups:<group>.<member>'. A cycle is
+# row keyed 'service_security_roles_groups:<group>.<member>'. A cycle is
 # refused at add time so the closure always terminates.
 #
 # The entitlements catalogue is the Entitlements subsystem's table, not this
@@ -65,7 +60,7 @@ class Decoration(BaseModel):
 # evaluate is true only when one of the function's roles is in the
 # decoration's roles AND one of the function's entitlements is in the
 # decoration's entitlements. Two independent gates; an empty list on either
-# side is false; anything that is not a Decoration is false.
+# side is false; anything that is not a SecurityContextDecoration is false.
 #
 # -- The boot gate -----------------------------------------------------------
 # startup refuses the boot (RuntimeError) when no enabled INTERACTIVE account
@@ -80,7 +75,7 @@ class Decoration(BaseModel):
 #   entitlements() -> dict[str, dict]         [sync, cache-only]
 #   entitlement_guid(name: str) -> str | None [sync, cache-only]
 #   effective_roles(names: Iterable[str]) -> set[str]   the names plus every role they contain
-#   resolve_decoration(context) -> Decoration           raises AccessDenied (DISABLED_ACCOUNT)
+#   resolve_decoration(context) -> SecurityContextDecoration           raises AccessDenied (DISABLED_ACCOUNT)
 #   evaluate(decoration, role_guids, entitlement_guids) -> bool   [sync]
 #   create(context, name, display, notes=None, package_guid=None) -> str   (the key)
 #   update(context, name, display=None, notes=None) -> None
@@ -96,22 +91,6 @@ class Decoration(BaseModel):
 #     for the startup reads)
 #   EntitlementsOperationsModule
 # ----------------------------------------------------------------------------
-
-TABLE = "service_security_roles"
-GROUPS_TABLE = "service_security_role_groups"
-
-# The registry operations this module dispatches (core-owned rows).
-READ_ALL = "db:security:roles:read_all:1"
-CREATE = "db:security:roles:create:1"
-UPDATE = "db:security:roles:update:1"
-DELETE = "db:security:roles:delete:1"
-GROUPS_READ_ALL = "db:security:role_groups:read_all:1"
-GROUPS_CREATE = "db:security:role_groups:create:1"
-GROUPS_DELETE = "db:security:role_groups:delete:1"
-USERS_READ = "db:account:users:read:1"
-USER_ROLES_READ_ACTIVE = "db:account:user_roles:read_active:1"
-USER_ENTITLEMENTS_READ_ACTIVE = "db:account:user_entitlements:read_active:1"
-USER_ROLES_READ_ADMINISTRATORS = "db:account:user_roles:read_administrators:1"
 
 # The boot gate: an enabled INTERACTIVE account holding this role must exist.
 ADMINISTRATOR_ROLE = "ROLE_GLOBAL_ADMIN"
@@ -147,20 +126,20 @@ class SecurityExecutionModule(BaseModule):
     if role is None:
       raise RuntimeError("%s is not in the roles catalogue: the boot is refused; run `init admin` once the catalogue is installed" % ADMINISTRATOR_ROLE)
     # Parameter order is the operation's input model order.
-    rows = await self._rows(USER_ROLES_READ_ADMINISTRATORS, {
+    rows = await self._rows("db:system:accounts:role_read_administrators:1", {
       "ref_role_guid": role,
-      "ref_kind_enum_guid": deterministic_guid(self._namespace, "contracts_primitives_enums", INTERACTIVE_KIND),
+      "ref_kind_enum_guid": deterministic_guid(self._namespace, "primitives_enums", INTERACTIVE_KIND),
     }, context)
     if not rows:
       raise RuntimeError("no enabled INTERACTIVE account holds %s: the boot is refused; run `init admin`" % ADMINISTRATOR_ROLE)
     logger.info("Administrator check passed (%d account(s))", len(rows))
 
   async def _reload(self, context: SecurityContext):
-    self._roles = {row["pub_name"]: row for row in await self._rows(READ_ALL, {}, context)}
+    self._roles = {row["pub_name"]: row for row in await self._rows("db:service:security:role_read_all:1", {}, context)}
     by_guid = {row["key_guid"].upper(): name for name, row in self._roles.items()}
     self._groups = {}
     self._group_keys = {}
-    for row in await self._rows(GROUPS_READ_ALL, {}, context):
+    for row in await self._rows("db:service:security:role_group_read_all:1", {}, context):
       group = by_guid.get(row["ref_group_guid"].upper())
       member = by_guid.get(row["ref_member_guid"].upper())
       if group is None or member is None:
@@ -208,30 +187,30 @@ class SecurityExecutionModule(BaseModule):
       effective |= self.members_of(name)
     return effective
 
-  async def resolve_decoration(self, context: SecurityContext) -> Decoration:
+  async def resolve_decoration(self, context: SecurityContext) -> SecurityContextDecoration:
     # Deny path first: any failure to read the actor, an unknown actor, a
     # row for another key, or an account that is not enabled is a refusal.
     # Nothing here supplies an identity in its place. The caller writes the
     # denial row (it holds the URN and the unit of work).
     if not isinstance(context, SecurityContext):
-      raise AccessDenied("AUTHORIZATION", "DISABLED_ACCOUNT", USERS_READ)
+      raise AccessDenied("AUTHORIZATION", "DISABLED_ACCOUNT", "db:system:accounts:user_read:1")
     actor = context.ref_actor_guid
     try:
-      account = await self._database.query(DBRequest(USERS_READ, {"key_guid": actor}, context))
+      account = await self._database.query(DBRequest("db:system:accounts:user_read:1", {"key_guid": actor}, context))
       if not isinstance(account, dict):
-        raise AccessDenied("AUTHORIZATION", "DISABLED_ACCOUNT", USERS_READ)
+        raise AccessDenied("AUTHORIZATION", "DISABLED_ACCOUNT", "db:system:accounts:user_read:1")
       if str(account.get("key_guid") or "").upper() != actor.upper():
-        raise AccessDenied("AUTHORIZATION", "DISABLED_ACCOUNT", USERS_READ)
+        raise AccessDenied("AUTHORIZATION", "DISABLED_ACCOUNT", "db:system:accounts:user_read:1")
       if account.get("pub_is_enabled") is not True:
-        raise AccessDenied("AUTHORIZATION", "DISABLED_ACCOUNT", USERS_READ)
-      role_rows = await self._rows(USER_ROLES_READ_ACTIVE, {"ref_user_guid": actor}, context)
-      entitlement_rows = await self._rows(USER_ENTITLEMENTS_READ_ACTIVE, {"ref_user_guid": actor}, context)
+        raise AccessDenied("AUTHORIZATION", "DISABLED_ACCOUNT", "db:system:accounts:user_read:1")
+      role_rows = await self._rows("db:system:accounts:role_read_active:1", {"ref_user_guid": actor}, context)
+      entitlement_rows = await self._rows("db:system:accounts:entitlement_read_active:1", {"ref_user_guid": actor}, context)
     except AccessDenied:
       raise
     except Exception as e:
       # An exception inside the check is a refusal; the account is not named.
       logger.error("Decoration read failed: %s", type(e).__name__)
-      raise AccessDenied("AUTHORIZATION", "DISABLED_ACCOUNT", USERS_READ)
+      raise AccessDenied("AUTHORIZATION", "DISABLED_ACCOUNT", "db:system:accounts:user_read:1")
     held = {str(row["ref_role_guid"]).upper() for row in role_rows if row.get("ref_role_guid")}
     # Groups expand by name through the catalogue; a held key the catalogue
     # does not know stays as held and contains nothing.
@@ -242,11 +221,11 @@ class SecurityExecutionModule(BaseModule):
       if key is not None:
         roles.add(key.upper())
     entitlements = {str(row["ref_entitlement_guid"]).upper() for row in entitlement_rows if row.get("ref_entitlement_guid")}
-    return Decoration(ref_user_guid=actor.upper(), roles=sorted(roles), entitlements=sorted(entitlements))
+    return SecurityContextDecoration(ref_user_guid=actor.upper(), roles=sorted(roles), entitlements=sorted(entitlements))
 
-  def evaluate(self, decoration: Decoration, role_guids: list[str], entitlement_guids: list[str]) -> bool:
+  def evaluate(self, decoration: SecurityContextDecoration, role_guids: list[str], entitlement_guids: list[str]) -> bool:
     # Two independent gates, both required; an empty list on either side is false.
-    if not isinstance(decoration, Decoration):
+    if not isinstance(decoration, SecurityContextDecoration):
       return False
     if not role_guids or not entitlement_guids or not decoration.roles or not decoration.entitlements:
       return False
@@ -259,9 +238,9 @@ class SecurityExecutionModule(BaseModule):
   async def create(self, context: SecurityContext, name: str, display: str, notes: str | None = None, package_guid: str | None = None) -> str:
     if name in self._roles:
       raise ValueError("security role '%s' already exists" % name)
-    key_guid = deterministic_guid(self._namespace, TABLE, name)
+    key_guid = deterministic_guid(self._namespace, "service_security_roles", name)
     # Parameter order is the operation's input model order.
-    await self._one(CREATE, {
+    await self._one("db:service:security:role_create:1", {
       "key_guid": key_guid,
       "ref_package_guid": package_guid,
       "pub_name": name,
@@ -274,7 +253,7 @@ class SecurityExecutionModule(BaseModule):
 
   async def update(self, context: SecurityContext, name: str, display: str | None = None, notes: str | None = None) -> None:
     row = self._require(name)
-    await self._one(UPDATE, {
+    await self._one("db:service:security:role_update:1", {
       "pub_display": row["pub_display"] if display is None else display,
       "pub_notes": row.get("pub_notes") if notes is None else notes,
       "key_guid": row["key_guid"],
@@ -284,7 +263,7 @@ class SecurityExecutionModule(BaseModule):
 
   async def delete(self, context: SecurityContext, name: str) -> None:
     row = self._require(name)
-    await self._one(DELETE, {"key_guid": row["key_guid"]}, context)
+    await self._one("db:service:security:role_delete:1", {"key_guid": row["key_guid"]}, context)
     await self._reload(context)
     logger.info("Deleted security role '%s'", name)
 
@@ -294,9 +273,9 @@ class SecurityExecutionModule(BaseModule):
       raise ValueError("adding '%s' to '%s' would make a cycle" % (member, group))
     if member in self._groups.get(group, ()):
       raise ValueError("'%s' is already a member of '%s'" % (member, group))
-    key_guid = deterministic_guid(self._namespace, GROUPS_TABLE, "%s.%s" % (group, member))
+    key_guid = deterministic_guid(self._namespace, "service_security_roles_groups", "%s.%s" % (group, member))
     # Parameter order is the operation's input model order.
-    await self._one(GROUPS_CREATE, {
+    await self._one("db:service:security:role_group_create:1", {
       "key_guid": key_guid,
       "ref_package_guid": package_guid,
       "ref_group_guid": group_row["key_guid"],
@@ -310,7 +289,7 @@ class SecurityExecutionModule(BaseModule):
     key_guid = self._group_keys.get((group, member))
     if key_guid is None:
       raise KeyError("'%s' is not a member of '%s'" % (member, group))
-    await self._one(GROUPS_DELETE, {"key_guid": key_guid}, context)
+    await self._one("db:service:security:role_group_delete:1", {"key_guid": key_guid}, context)
     await self._reload(context)
     logger.info("Removed '%s' from group '%s'", member, group)
 

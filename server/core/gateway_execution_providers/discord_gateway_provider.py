@@ -19,9 +19,8 @@ DISCORD_LOGGERS = ("discord", "discord.http", "discord.client", "discord.gateway
 
 
 # ----------------------------------------------------------------------------
-# DiscordSendParams: the parameters of the 'send' operation, the model an
-# IoRequest names (by its registry name, discord_send_params) and writes its
-# params in. channel_id NULL means the system channel.
+# DiscordSendParams (future model): Defined here as a stub until the Setup
+# package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class DiscordSendParams(BaseModel):

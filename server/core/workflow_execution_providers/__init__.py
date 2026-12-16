@@ -9,15 +9,8 @@ from server.kernel.database_operations_module import DatabaseOperationsModule
 logger = logging.getLogger(__name__.split('.')[-1])
 
 # ----------------------------------------------------------------------------
-# WorkflowQueueRow: one new row of system_workflow_queue, as the declare
-# operation writes it (its input model order).
-# ----------------------------------------------------------------------------
-# The instance's key, the job's own package (NULL when the definition has
-# none), its definition, status and disposition, its batch number, its copy of
-# the step document, whether and how often it may retry, and the principal on
-# whose behalf it was declared (from the declaring SecurityContext, never
-# defaulted). The context column is NULL: a declaration writes no context
-# row; the provider fills it when it logs a flagged table (not built).
+# WorkflowQueueRow (future model): Defined here as a stub until the Setup
+# package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class WorkflowQueueRow(BaseModel):
@@ -35,17 +28,8 @@ class WorkflowQueueRow(BaseModel):
 
 
 # ----------------------------------------------------------------------------
-# WorkflowQueueClaim: the claimed queue row, as the claim operation returns it
-# (the workflow_queue_claim_output model).
-# ----------------------------------------------------------------------------
-# The instance's key, its definition and package (NULL when the job has
-# none), its batch number, its copy of the step document, whether and how
-# often it may retry, the attempts so far (this claim counted), its
-# disposition, the started_on stamp the claim wrote, its definition's name
-# (the claim joins service_workflow_definitions for it), the principal the
-# queue row holds, its context column (NULL unless the row was logged) and
-# the job's actor (the definition's ref_actor_guid). The last three are what
-# the run context is minted from.
+# WorkflowQueueClaim (future model): Defined here as a stub until the Setup
+# package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class WorkflowQueueClaim(BaseModel):
@@ -66,8 +50,8 @@ class WorkflowQueueClaim(BaseModel):
 
 
 # ----------------------------------------------------------------------------
-# WorkflowQueueInstance: one queue row as it stands, as the read operation
-# returns it.
+# WorkflowQueueInstance (future model): Defined here as a stub until the Setup
+# package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class WorkflowQueueInstance(BaseModel):
@@ -86,18 +70,8 @@ class WorkflowQueueInstance(BaseModel):
 
 
 # ----------------------------------------------------------------------------
-# WorkflowHistoryRecord: one row of system_workflow_history, as the record
-# operation writes it.
-# ----------------------------------------------------------------------------
-# The narrow record of one TERMINAL outcome (COMPLETE, or the FAILED that
-# spent the attempts): its own key, the package of the queue row it ran from,
-# the definition and the name it ran as,
-# the queue row it ran from (no FK: queue rows may be purged), the host that
-# ran it, the principal on whose behalf it ran (the queue row's), the outcome
-# and the disposition, the batch number and the attempts, when it started (the
-# claim's stamp) and finished, how long it ran, the error when it failed and
-# the actor that ran it (the job's). The context column is NULL: a run
-# writes no context row.
+# WorkflowHistoryRecord (future model): Defined here as a stub until the Setup
+# package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class WorkflowHistoryRecord(BaseModel):

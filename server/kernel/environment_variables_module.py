@@ -30,7 +30,11 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #   get_unixodbc_version() -> str | None
 #
 # UNITY_ENTRYPOINT is loaded with the others: each launch script exports its
-# own file name. The host refuses to start without it.
+# own file name. The host refuses to start without it. JWT_SECRET (the
+# session signing key), ENTRA_CLIENT_ID, ENTRA_AUTH_SECRET and
+# ENTRA_AUTH_REDIRECT (the app registration) and OAUTH_ISSUER (the address this
+# server publishes to OAuth and MCP clients, scheme and port included) are
+# Auth's; Auth refuses to start without them. None is ever logged.
 #
 # -- Dependencies ------------------------------------------------------------
 #   None. Every other module waits on this one, directly or not.
@@ -78,6 +82,11 @@ class EnvironmentVariablesModule(BaseModule):
       "SETUP_ENABLED",
       "DISCORD_SECRET",
       "UNITY_ENTRYPOINT",
+      "JWT_SECRET",
+      "ENTRA_CLIENT_ID",
+      "ENTRA_AUTH_SECRET",
+      "ENTRA_AUTH_REDIRECT",
+      "OAUTH_ISSUER",
     ]
 
     for var in required:

@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # Database schema version this kernel is built for. Setup mode compares it
 # with the database_version configuration row; the installer and migration
 # scripts are generated from it.
-DATABASE_VERSION = "0.2.3"
+DATABASE_VERSION = "0.2.8"
 
 # The code a host ends its process with when its registry row says
 # RELOADING, for the host runtime to restart it on: neither 0 (setup mode's
@@ -61,7 +61,7 @@ class BaseProvider(ABC):
 # (ModuleManager.discover): it walks the whole server/ folder and imports every
 # file whose name ends in _module.py; the suffix is the only rule, the class is
 # named from the file stem, one instance of each is registered. No folder list,
-# no package filter, no order. The listing (etg.contracts_modules) does not
+# no package filter, no order. The listing (etg.modules) does not
 # choose what loads: after start_all the LifecycleManager's listing gate
 # refuses the boot when a loaded module has no row, or a loadable row in a
 # sealed package was not loaded.
@@ -103,7 +103,7 @@ class BaseProvider(ABC):
 #                   .note_dependency) and nothing more: same argument, same
 #                   return, no refusal, no ordering. The note is an
 #                   observation for the boot gate, which the lifecycle runs
-#                   after start_all against contracts_modules_dependencies.
+#                   after start_all against modules_dependencies.
 #                   It cannot refuse at call time: the rows are unreadable
 #                   until the Database modules are up.
 #
@@ -198,17 +198,8 @@ class BaseModule(ABC):
 
 
 # ----------------------------------------------------------------------------
-# ModuleListing: one row of etg.contracts_modules, as the module listing
-# operation (db:contracts:modules:read_all:1) returns it.
-# ----------------------------------------------------------------------------
-# The listing is the gate: the LifecycleManager refuses the boot when a
-# gathered module has no row here, or a loadable row (role MANAGER, EXECUTOR
-# or PRIMITIVE, not abstract) in a sealed package was not gathered. Role,
-# component and package are GUIDs (module_role enum, contracts_components
-# row, package manifest row); BaseModule itself has no role. The boot gate
-# compares the components of a noted get_module pair by
-# ref_component_guid. The lifecycle filters by role, abstract flag and
-# package in Python.
+# ModuleListing (future model): Defined here as a stub until the Setup package
+# generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class ModuleListing(BaseModel):
@@ -221,12 +212,8 @@ class ModuleListing(BaseModel):
 
 
 # ----------------------------------------------------------------------------
-# ModuleDependencyRow: one row of etg.contracts_modules_dependencies, as the
-# dependency operation (db:contracts:modules:read_dependencies:1) returns it.
-# ----------------------------------------------------------------------------
-# By name: the module, the module it depends on, and the kind (a
-# module_dependency_kind member name: REQUIRES, INHERITS or EXTENDS). The
-# boot gate compares these rows with the get_module pairs noted at startup.
+# ModuleDependencyRow (future model): Defined here as a stub until the Setup
+# package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class ModuleDependencyRow(BaseModel):
@@ -236,13 +223,8 @@ class ModuleDependencyRow(BaseModel):
 
 
 # ----------------------------------------------------------------------------
-# PackageManifestRow: one row of dbo.service_packages_manifest, as the
-# manifest operation (db:contracts:db:list_manifest_rows:1, output model
-# list_manifest_rows_output) returns it.
-# ----------------------------------------------------------------------------
-# The listing gate maps a listing's ref_package_guid to its package: a
-# loadable row whose package is missing from the manifest, or not sealed,
-# refuses the boot.
+# PackageManifestRow (future model): Defined here as a stub until the Setup
+# package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class PackageManifestRow(BaseModel):
@@ -253,17 +235,8 @@ class PackageManifestRow(BaseModel):
 
 
 # ----------------------------------------------------------------------------
-# SecurityContext: who is acting, carried by a unit of work. Frozen: a
-# context is never edited. It is not a token (the token is the client's
-# bearer) and it lives in memory: it has a system_security_contexts row only
-# when a row refers to it.
-# ----------------------------------------------------------------------------
-# Every database statement runs under one (DBRequest.context).
-# GUIDs are upper-case strings. The actor is who acts, the principal on whose
-# behalf; the parent is the context this one was minted under (None for a
-# root). channel is a security_channel member's row key; host and instance
-# are this process's registered service_hosts row. pub_sealed is the flag the
-# minting layer sets (False for the kernel context).
+# SecurityContext (future model): Defined here as a stub until the Setup
+# package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class SecurityContext(BaseModel):
@@ -298,27 +271,44 @@ class AccessDenied(Exception):
 
 
 # ----------------------------------------------------------------------------
+# ServiceUnavailable: something outside the application that a call depends
+# on did not answer (an identity provider). It is not a refusal of the
+# caller: nothing is recorded, no denial row is written. RPC answers its
+# reason and the route answers 503.
+# ----------------------------------------------------------------------------
+#   reason   what is unavailable (PROVIDER_UNAVAILABLE)
+#   subject  which one: the provider's name
+# ----------------------------------------------------------------------------
+
+class ServiceUnavailable(Exception):
+  def __init__(self, reason: str, subject: str):
+    super().__init__("%s %s" % (reason, subject))
+    self.reason = reason
+    self.subject = subject
+
+
+# ----------------------------------------------------------------------------
 # kernel_context: the context the kernel itself works under (bootstrap reads,
 # the host registry, the heartbeat and the stale sweep, the listing gate).
 # ----------------------------------------------------------------------------
 # Derived by formula over NS_HASH and the hostname EnvironmentVariablesModule
 # reads; any module derives it, nothing passes it. Key per process:
 # system_security_contexts:kernel.<hostname>.<pid>. Actor and principal are
-# the service account (system_users:service); no parent; channel KERNEL; host
+# the service account (system_accounts_users:service); no parent; channel KERNEL; host
 # and instance are both this process's registered service_hosts row
 # (instance_key). Not sealed. KernelSecurityExecutionModule writes its row
 # once the host row exists.
 # ----------------------------------------------------------------------------
 
 def kernel_context(namespace: uuid.UUID, hostname: str) -> SecurityContext:
-  service = deterministic_guid(namespace, 'system_users', 'service')
+  service = deterministic_guid(namespace, 'system_accounts_users', 'service')
   instance = instance_key(namespace, hostname)
   return SecurityContext(
     key_guid=deterministic_guid(namespace, 'system_security_contexts', 'kernel.%s.%d' % (hostname, os.getpid())),
     ref_actor_guid=service,
     ref_principal_guid=service,
     ref_parent_context_guid=None,
-    ref_channel_enum_guid=deterministic_guid(namespace, 'contracts_primitives_enums', 'security_channel.KERNEL'),
+    ref_channel_enum_guid=deterministic_guid(namespace, 'primitives_enums', 'security_channel.KERNEL'),
     ref_host_guid=instance,
     ref_instance_guid=instance,
     pub_sealed=False,
