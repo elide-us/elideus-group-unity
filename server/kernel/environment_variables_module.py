@@ -36,6 +36,10 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # server publishes to OAuth and MCP clients, scheme and port included) are
 # Auth's; Auth refuses to start without them. None is ever logged.
 #
+# LOGGING_LEVEL is the name of a Python logging level. It is applied here
+# because every other module waits on this one; main.py's level holds until
+# then, and stays when the variable is absent. An unknown name stops the start.
+#
 # -- Dependencies ------------------------------------------------------------
 #   None. Every other module waits on this one, directly or not.
 # ----------------------------------------------------------------------------
@@ -62,6 +66,9 @@ class EnvironmentVariablesModule(BaseModule):
 
   async def startup(self):
     self._load_all()
+    level = self._env.get("LOGGING_LEVEL")
+    if level:
+      logging.getLogger().setLevel(level)
     self._hostname = socket.gethostname()
     self._ffmpeg_version = await asyncio.to_thread(self._read_ffmpeg_version)
     self._libodbc2_version = await asyncio.to_thread(self._read_package_version, "libodbc2")
@@ -80,6 +87,7 @@ class EnvironmentVariablesModule(BaseModule):
       "MYSQL_CONNECTION_STRING",
       "NS_HASH",
       "SETUP_ENABLED",
+      "LOGGING_LEVEL",
       "DISCORD_SECRET",
       "UNITY_ENTRYPOINT",
       "JWT_SECRET",

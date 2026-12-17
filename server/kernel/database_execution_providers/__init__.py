@@ -179,9 +179,9 @@ class ComposedDatabaseManagementProvider(ABC):
 # ----------------------------------------------------------------------------
 # BaseDatabaseManagementWorker
 # ----------------------------------------------------------------------------
-# Subsystem-level ABC extending BaseWorker. Today it carries only the
-# lifecycle contract it inherits and serves as the placeholder the Management
-# executor instantiates. When the core-tier task orchestration substrate
+# Subsystem-level ABC extending BaseWorker. Today it carries the lifecycle
+# contract it inherits and run(), which setup calls; to the Management
+# executor it is still a placeholder. When the core-tier task orchestration substrate
 # lands, this class gains the claim/dispatch contract, and a concrete
 # MssqlManagementWorker is written to satisfy it.
 #
@@ -189,8 +189,16 @@ class ComposedDatabaseManagementProvider(ABC):
 # ----------------------------------------------------------------------------
 
 class BaseDatabaseManagementWorker(BaseWorker):
+  # No provider until a caller has DDL to run: setup is the first.
+  def __init__(self, provider: ComposedDatabaseManagementProvider | None = None):
+    self._provider = provider
+
   async def start(self) -> None:
     pass
 
   async def stop(self) -> None:
     pass
+
+  # One script of DDL, whole or not at all. Answers the batches it ran.
+  async def run(self, context: SecurityContext, script: str) -> int:
+    raise NotImplementedError

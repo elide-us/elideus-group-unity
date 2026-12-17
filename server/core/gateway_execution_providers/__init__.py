@@ -66,6 +66,7 @@ class RouteRow(BaseModel):
   pub_fields: list[str] | None = None
   pub_request: str | None = None
   pub_response: str | None = None
+  pub_mode: str
 
 
 # ----------------------------------------------------------------------------

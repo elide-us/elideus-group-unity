@@ -28,8 +28,8 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # forwarded would queue its own error.
 #
 # This is the one place a log line can be tested for audit; that test is
-# deferred with audit logging. The level is main.py's until the log_level
-# configuration row exists.
+# deferred with audit logging. The level is the LOGGING_LEVEL variable's,
+# applied by EnvironmentVariablesModule.
 #
 # -- Dependencies ------------------------------------------------------------
 #   DatabaseOperationsModule
