@@ -4,11 +4,20 @@ from fastapi import FastAPI
 from contextlib import asynccontextmanager
 
 from server.lifecycle_manager import LifecycleManager
+from server.setup.setup_module import SetupModule
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+  # Setup mode: no module is loaded and nothing seals, the setup pages run instead.
+  if os.getenv("SETUP_ENABLED") == "1":
+    setup = SetupModule(app)
+    await setup.open()
+    yield
+    await setup.close()
+    return
+
   lifecycle = LifecycleManager(app)
   try:
     try:

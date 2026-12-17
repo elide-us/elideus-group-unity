@@ -61,9 +61,10 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # naming the module that owns it and the function that answers, and the row
 # is the only place its path, methods and name are written. At startup the
 # executor reads them (db:contracts:http:route_read_all:1, in ordinal order)
-# and binds every row whose module is one of its providers to that provider's
-# method on the app; then the app's whole route list must equal the rows, in
-# order, by path, name, methods, module and function. A row that is not a
+# and binds every LIVE row whose module is one of its providers to that provider's
+# method on the app; then the app's whole route list must equal the LIVE rows, in
+# order, by path, name, methods, module and function. A SETUP row describes the
+# setup utility, which binds its own, and is skipped here. A LIVE row that is not a
 # ROUTE, a row with no method, a path and method declared twice, a function
 # that is missing or private, a proxied address whose urn function RPC does
 # not have, or any difference stops the boot. An address is
@@ -148,8 +149,9 @@ MAX_LENGTH_KEY = "discord_message_max_length"
 BODY_LIMIT_KEY = "gateway_body_max_bytes"
 # The workflow definition that keeps the Discord guild registry in line with the client.
 GUILD_SYNC = "discord_guild_sync"
-# The one route_kind member the gateway binds.
+# The one route_kind member the gateway binds, and the one route_mode member.
 ROUTE_KIND = "ROUTE"
+ROUTE_MODE = "LIVE"
 
 
 class GatewayExecutionModule(BaseModule):
@@ -246,8 +248,9 @@ class GatewayExecutionModule(BaseModule):
       rows = [RouteRow.model_validate(row) for row in ([] if raw is None else raw if isinstance(raw, list) else [raw])]
     except ValidationError as e:
       raise RuntimeError("db:contracts:http:route_read_all:1 returned a row that is not a RouteRow: %s" % e.errors(include_url=False))
+    rows = [row for row in rows if row.pub_mode == ROUTE_MODE]
     if not rows:
-      raise RuntimeError("db:contracts:http:route_read_all:1 returned no rows: the server's addresses cannot be bound")
+      raise RuntimeError("db:contracts:http:route_read_all:1 returned no %s rows: the server's addresses cannot be bound" % ROUTE_MODE)
     owners = {type(provider).__name__: provider for provider in self._providers.values()}
     claimed: set[tuple[str, str]] = set()
     bound = 0

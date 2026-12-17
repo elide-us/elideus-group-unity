@@ -7,6 +7,7 @@ from . import BaseDatabaseTransactionProvider, ComposedDatabaseManagementProvide
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
+_BATCH_SEPARATOR = re.compile(r"^[ \t]*GO[ \t]*$", re.IGNORECASE | re.MULTILINE)
 _PROCEDURE_HEADER = re.compile(r"^\s*CREATE\s+(?:OR\s+ALTER\s+)?PROC(?:EDURE)?\b", re.IGNORECASE)
 
 # constraint_disposition (hard-coded map): Mirrors the enum rows until the
@@ -31,8 +32,32 @@ class MssqlManagementProvider(ComposedDatabaseManagementProvider):
         return None
 
   async def alter(self, context: SecurityContext, target: str, **params: Any) -> Any:
-    logger.error("alter target '%s' not implemented", target)
-    return None
+    match target:
+      case "script":
+        return await self._run_script(params["script"])
+      case _:
+        logger.error("alter target '%s' not implemented", target)
+        return None
+
+  async def _run_script(self, script: str) -> int:
+    # One transaction: a script that fails leaves nothing behind.
+    batches = [batch for batch in _BATCH_SEPARATOR.split(script) if batch.strip()]
+    async with self._provider.pool.acquire() as conn:
+      conn.autocommit = False
+      try:
+        async with conn.cursor() as cur:
+          for batch in batches:
+            await cur.execute(batch)
+            # An error past a batch's first statement is raised only when its result is reached.
+            while await cur.nextset():
+              pass
+        await conn.commit()
+      except BaseException:
+        await conn.rollback()
+        raise
+      finally:
+        conn.autocommit = True
+    return len(batches)
 
   async def _generate_create_table(self, context: SecurityContext, table: str) -> Any:
     sql = """SELECT

@@ -1055,6 +1055,8 @@ async def make_installer(conn, prefix: str = 'installer') -> str:
   # checked-in kernel DDL when the database round-trips.
   sections: list[str] = []
   sections.append('SET ANSI_NULLS ON;\nGO\nSET QUOTED_IDENTIFIER ON;\nGO\n')
+  # A wipe leaves the schema behind; a database that never had one needs it first.
+  sections.append("IF SCHEMA_ID(N'%s') IS NULL EXEC(N'CREATE SCHEMA [%s]');\nGO\n" % (KERNEL_SCHEMA, KERNEL_SCHEMA))
 
   sections.append('-- =====================================================================')
   sections.append('-- Static prelude: types table')
