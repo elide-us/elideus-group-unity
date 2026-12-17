@@ -1,7 +1,7 @@
 from __future__ import annotations
 import asyncio
 
-from scriptlib import connect, make_installer, install, list_packages, uninstall, make_package, make_requirements, populate, init_admin, login
+from scriptlib import connect, make_installer, install, list_packages, uninstall, make_package, make_packages, make_requirements, populate, init_admin, login
 # migrate (future setup module): Unwired after the 0.2.5 rename ran; kept until the setup module owns migrations.
 # Code: migrations/v0.2.5/migrate_0_2_5.py. Handoff: TheOracleMCP entry F052752C-2652-401B-ACF1-7C8DF9279E8E.
 # from migrate_0_2_5 import migrate
@@ -15,6 +15,7 @@ Available commands:
   populate                      Reflect sys.* into db_* (fill kernel tables)
   make installer [name]         Read db_*, write <name>_YYYYMMDD.sql (the kernel installer)
   make package [name]           Export one package's owned rows -> <name>.json.gz (default: kernel)
+  make packages                 Export every package in the registry, one <name>.json.gz each
   make requirements             Write requirements.txt + requirements-dev.txt from the library primitive rows
   install <file>                Install a package file (.json or .json.gz): register → schema → materialize → data → seal
   list packages                 Show installed packages and row ownership
@@ -72,6 +73,11 @@ async def interactive_console(conn):
           await make_package(conn, name)
         except Exception as e:
           print('Error making package: %s' % e)
+      case ['make', 'packages']:
+        try:
+          await make_packages(conn)
+        except Exception as e:
+          print('Error making packages: %s' % e)
       case ['make', 'requirements']:
         try:
           await make_requirements(conn)

@@ -1292,6 +1292,13 @@ async def make_package(conn, name: str = 'kernel') -> None:
   print('  total: %d rows' % len(rows))
 
 
+async def make_packages(conn) -> None:
+  """Export every package in the registry (dbo.service_packages_manifest), one
+  <name>.json.gz each, as make_package does."""
+  for package in await _query_json(conn, f"SELECT pub_name FROM {_mt()} ORDER BY pub_name FOR JSON PATH"):
+    await make_package(conn, package['pub_name'])
+
+
 # =============================================================================
 # make_requirements
 # =============================================================================

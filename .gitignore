@@ -1,5 +1,6 @@
 # MCP Server Registration SQL file
 mcp_reg.sql
+*.bacpac
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
