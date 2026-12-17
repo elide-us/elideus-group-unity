@@ -365,7 +365,7 @@ CREATE TABLE [etg].[components] (
   [key_guid] UNIQUEIDENTIFIER NOT NULL,
   [ref_package_guid] UNIQUEIDENTIFIER NULL,
   [pub_name] NVARCHAR(128) NOT NULL,
-  [pub_notes] NVARCHAR(512) NULL,
+  [pub_notes] NVARCHAR(512) NOT NULL,
   [priv_created_on] DATETIMEOFFSET(7) DEFAULT (SYSDATETIMEOFFSET()) NOT NULL,
   [priv_modified_on] DATETIMEOFFSET(7) DEFAULT (SYSDATETIMEOFFSET()) NOT NULL
 );
@@ -559,6 +559,14 @@ CREATE TABLE [etg].[modules] (
   [priv_created_on] DATETIMEOFFSET(7) DEFAULT (SYSDATETIMEOFFSET()) NOT NULL,
   [priv_modified_on] DATETIMEOFFSET(7) DEFAULT (SYSDATETIMEOFFSET()) NOT NULL
 );
+CREATE TABLE [etg].[modules_db_operations] (
+  [key_guid] UNIQUEIDENTIFIER NOT NULL,
+  [ref_module_guid] UNIQUEIDENTIFIER NOT NULL,
+  [ref_operation_guid] UNIQUEIDENTIFIER NOT NULL,
+  [ref_package_guid] UNIQUEIDENTIFIER NOT NULL,
+  [priv_created_on] DATETIMEOFFSET(7) DEFAULT (SYSDATETIMEOFFSET()) NOT NULL,
+  [priv_modified_on] DATETIMEOFFSET(7) DEFAULT (SYSDATETIMEOFFSET()) NOT NULL
+);
 CREATE TABLE [etg].[modules_dependencies] (
   [key_guid] UNIQUEIDENTIFIER NOT NULL,
   [ref_module_guid] UNIQUEIDENTIFIER NOT NULL,
@@ -713,6 +721,7 @@ CREATE TABLE [etg].[urn_functions_channels] (
   [ref_function_guid] UNIQUEIDENTIFIER NOT NULL,
   [ref_channel_enum_guid] UNIQUEIDENTIFIER NOT NULL,
   [ref_package_guid] UNIQUEIDENTIFIER NOT NULL,
+  [pub_description] NVARCHAR(MAX) NOT NULL,
   [priv_created_on] DATETIMEOFFSET(7) DEFAULT (SYSDATETIMEOFFSET()) NOT NULL,
   [priv_modified_on] DATETIMEOFFSET(7) DEFAULT (SYSDATETIMEOFFSET()) NOT NULL
 );
@@ -772,9 +781,9 @@ VALUES
 INSERT INTO [dbo].[service_packages_manifest]
   (key_guid, ref_package_guid, pub_name, pub_version, pub_last_version, pub_is_sealed)
 VALUES
-  ('F1954052-001D-5818-90DC-1953ADA7ABA1', 'F1954052-001D-5818-90DC-1953ADA7ABA1', 'core', '0.2.8', NULL, 0),
-  ('3051B31E-E885-52A0-A68A-2643EF82A8EC', '3051B31E-E885-52A0-A68A-2643EF82A8EC', 'setup', '0.2.8', NULL, 0),
-  ('7E203E54-5538-5C0F-B6E5-D276DCD04C36', '7E203E54-5538-5C0F-B6E5-D276DCD04C36', 'kernel', '0.2.8', NULL, 0);
+  ('F1954052-001D-5818-90DC-1953ADA7ABA1', 'F1954052-001D-5818-90DC-1953ADA7ABA1', 'core', '0.2.10', NULL, 0),
+  ('3051B31E-E885-52A0-A68A-2643EF82A8EC', '3051B31E-E885-52A0-A68A-2643EF82A8EC', 'setup', '0.2.10', NULL, 0),
+  ('7E203E54-5538-5C0F-B6E5-D276DCD04C36', '7E203E54-5538-5C0F-B6E5-D276DCD04C36', 'kernel', '0.2.10', NULL, 0);
 
 -- primitives_enums_types seed
 INSERT INTO [etg].[primitives_enums_types]
@@ -911,7 +920,7 @@ GO
 INSERT INTO [dbo].[service_system_configuration]
   (key_guid, ref_package_guid, pub_key, pub_value)
 VALUES
-  ('518CD840-0D12-5601-84EF-87FA6FA0E67F', '7E203E54-5538-5C0F-B6E5-D276DCD04C36', 'database_version', '0.2.8');
+  ('518CD840-0D12-5601-84EF-87FA6FA0E67F', '7E203E54-5538-5C0F-B6E5-D276DCD04C36', 'database_version', '0.2.10');
 GO
 
 -- Indexes
@@ -978,6 +987,8 @@ ALTER TABLE [dbo].[service_system_configuration] ADD CONSTRAINT [UQ_ssc_key] UNI
 ALTER TABLE [dbo].[system_security_denials] ADD CONSTRAINT [PK_system_security_denials] PRIMARY KEY CLUSTERED ([key_guid]);
 ALTER TABLE [etg].[http_routes_modules_functions] ADD CONSTRAINT [PK_http_routes_modules_functions] PRIMARY KEY CLUSTERED ([key_guid]);
 ALTER TABLE [etg].[http_routes_modules_functions] ADD CONSTRAINT [UQ_hrmf_route] UNIQUE NONCLUSTERED ([ref_route_guid]);
+ALTER TABLE [etg].[modules_db_operations] ADD CONSTRAINT [PK_modules_db_operations] PRIMARY KEY CLUSTERED ([key_guid]);
+ALTER TABLE [etg].[modules_db_operations] ADD CONSTRAINT [UQ_mdo_module_operation] UNIQUE NONCLUSTERED ([ref_module_guid], [ref_operation_guid]);
 ALTER TABLE [dbo].[system_accounts_clients] ADD CONSTRAINT [PK_system_accounts_clients] PRIMARY KEY CLUSTERED ([key_guid]);
 ALTER TABLE [dbo].[system_accounts_clients] ADD CONSTRAINT [UQ_sac_client_id] UNIQUE NONCLUSTERED ([pub_client_id]);
 ALTER TABLE [etg].[primitives_libraries_hashes] ADD CONSTRAINT [PK_primitives_libraries_hashes] PRIMARY KEY CLUSTERED ([key_guid]);
@@ -1128,6 +1139,9 @@ ALTER TABLE [etg].[http_routes_modules_functions] ADD CONSTRAINT [FK_hrmf_module
 ALTER TABLE [etg].[http_routes_modules_functions] ADD CONSTRAINT [FK_hrmf_package] FOREIGN KEY ([ref_package_guid]) REFERENCES [dbo].[service_packages_manifest] ([key_guid]) ON DELETE CASCADE;
 ALTER TABLE [etg].[http_routes_modules_functions] ADD CONSTRAINT [FK_hrmf_route] FOREIGN KEY ([ref_route_guid]) REFERENCES [etg].[http_routes] ([key_guid]);
 ALTER TABLE [etg].[primitives_types] ADD CONSTRAINT [FK_pt_package] FOREIGN KEY ([ref_package_guid]) REFERENCES [dbo].[service_packages_manifest] ([key_guid]) ON DELETE CASCADE;
+ALTER TABLE [etg].[modules_db_operations] ADD CONSTRAINT [FK_mdo_module] FOREIGN KEY ([ref_module_guid]) REFERENCES [etg].[modules] ([key_guid]);
+ALTER TABLE [etg].[modules_db_operations] ADD CONSTRAINT [FK_mdo_operation] FOREIGN KEY ([ref_operation_guid]) REFERENCES [etg].[db_operations] ([key_guid]);
+ALTER TABLE [etg].[modules_db_operations] ADD CONSTRAINT [FK_mdo_package] FOREIGN KEY ([ref_package_guid]) REFERENCES [dbo].[service_packages_manifest] ([key_guid]) ON DELETE CASCADE;
 ALTER TABLE [dbo].[system_accounts_clients] ADD CONSTRAINT [FK_sac_package] FOREIGN KEY ([ref_package_guid]) REFERENCES [dbo].[service_packages_manifest] ([key_guid]) ON DELETE CASCADE;
 ALTER TABLE [etg].[primitives_libraries_hashes] ADD CONSTRAINT [FK_plh_library] FOREIGN KEY ([ref_library_guid]) REFERENCES [etg].[primitives_libraries] ([key_guid]);
 ALTER TABLE [etg].[primitives_libraries_hashes] ADD CONSTRAINT [FK_plh_package] FOREIGN KEY ([ref_package_guid]) REFERENCES [dbo].[service_packages_manifest] ([key_guid]) ON DELETE CASCADE;
