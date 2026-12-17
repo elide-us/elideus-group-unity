@@ -1,11 +1,12 @@
-import logging, uuid
+import json, logging, re, uuid
 
 from dataclasses import dataclass
 from typing import Any
 from fastapi import FastAPI
 
 from . import AccessDenied, BaseModule, SecurityContext, kernel_context
-from .database_execution_module import DatabaseExecutionModule
+from .database_execution_module import DatabaseExecutionModule, GraphFinding, GraphNode, GraphRows, GraphStructure, PackageFile, PackageReport, PackageRow
+from .database_execution_providers import EngineQueries
 from .environment_variables_module import EnvironmentVariablesModule
 from server.helpers import deterministic_guid
 
@@ -54,6 +55,15 @@ def _subject(value: object) -> str:
 #   query(DBRequest)   -> parsed JSON (dict | list) | None
 #   execute(DBRequest) -> rowcount (int) | None
 #   flush()            -> clears entire registry cache
+#   read_structure(context) -> GraphStructure
+#   read_node(context, name) -> GraphNode | None
+#   check_package(context, package, files, rows) -> PackageReport
+#
+# The last three are RPC functions (urn:service:contracts:*:1), what an agent
+# reads before it writes a package and checks the package against. They read
+# and answer; nothing is written and no source is run. Their reads are named
+# operations like any other, so each engine has its own text for them; the
+# work is the executor's.
 #
 # -- The operations gate -----------------------------------------------------
 # A request whose context is not a SecurityContext is refused before the op
@@ -246,6 +256,88 @@ class DatabaseOperationsModule(BaseModule):
     affected = await self._db.execute(sql, params, self._kernel)
     if affected != 1:
       raise RuntimeError("%s affected %s rows, expected 1" % ("db:system:security:denial_create:1", affected))
+
+  async def read_structure(self, context: SecurityContext) -> GraphStructure:
+    return self._db.structure(await self._graph(context))
+
+  async def read_node(self, context: SecurityContext, name: str) -> GraphNode | None:
+    node = self._db.node(await self._graph(context), name)
+    if node is not None and node.kind == "table":
+      engine = await self._db.reflect(await self._engine_queries(), context)
+      node.engine = next((table for table in engine.tables if table.name == name), None)
+    return node
+
+  async def check_package(self, context: SecurityContext, package: str, files: list[PackageFile], rows: list[PackageRow]) -> PackageReport:
+    # RPC hands records over as it received them, checked field by field.
+    given = [PackageFile.model_validate(f) for f in files]
+    declared = [PackageRow.model_validate(r) for r in rows]
+    # Refused before a graph is read or a line parsed.
+    settings = {row["pub_key"]: row.get("pub_value") for row in await self.query(DBRequest("db:service:system:configuration_read_all:1", {}, context)) or []}
+    limit = int(settings["package_check_max_characters"])
+    size = sum(len(f.source) for f in given) + sum(len(json.dumps(r.data)) for r in declared)
+    refused = []
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", package):
+      refused.append(GraphFinding(rule="name", place=package[:64], text="a package name is lower case letters, digits and underscores: it is a folder of server/"))
+    if size > limit:
+      refused.append(GraphFinding(rule="size", place=package[:64], text="%d characters submitted, the limit is %d (package_check_max_characters): send only what is new or changed" % (size, limit)))
+    if refused:
+      return PackageReport(package=package[:64], is_compliant=False, findings=refused, unchecked=[], components=[], existing=[])
+    return await self._db.check(await self._graph(context), package, given, declared)
+
+  async def _graph(self, context: SecurityContext) -> GraphRows:
+    operations = {
+      "packages": "db:service:packages:manifest_read_all:1",
+      "package_dependencies": "db:service:packages:dependency_read_all:1",
+      "components": "db:contracts:components:component_read_all:1",
+      "component_dependencies": "db:contracts:components:dependency_read_all:1",
+      "modules": "db:contracts:modules:module_read_all:1",
+      "module_dependencies": "db:contracts:modules:dependency_read_all:1",
+      "module_operations": "db:contracts:modules:db_operation_read_all:1",
+      "functions": "db:contracts:modules:function_read_all:1",
+      "models": "db:contracts:modules:model_read_all:1",
+      "module_model_fields": "db:contracts:modules:model_field_read_all:1",
+      "operations": "db:contracts:db:operation_read_all:1",
+      "operation_models": "db:contracts:db:operation_model_read_all:1",
+      "operation_fields": "db:contracts:db:operation_model_field_read_all:1",
+      "tables": "db:contracts:db:table_read_all:1",
+      "columns": "db:contracts:db:column_read_all:1",
+      "indexes": "db:contracts:db:index_read_all:1",
+      "constraints": "db:contracts:db:constraint_read_all:1",
+      "constraint_columns": "db:contracts:db:constraint_column_read_all:1",
+      "types": "db:contracts:primitives:type_read_all:1",
+      "enums": "db:contracts:primitives:enum_read_all:1",
+      "namespaces": "db:contracts:urn:namespace_read_all:1",
+      "domains": "db:contracts:urn:domain_read_all:1",
+      "subdomains": "db:contracts:urn:subdomain_read_all:1",
+      "urns": "db:contracts:urn:function_read_all:1",
+      "grants": "db:contracts:urn:grant_read_all:1",
+      "channels": "db:contracts:urn:channel_read_all:1",
+      "roles": "db:service:security:role_read_all:1",
+      "entitlements": "db:service:security:entitlement_read_all:1",
+      "routes": "db:contracts:http:route_read_all:1",
+    }
+    # A read that does not resolve is refused: a graph with a part missing
+    # would call a package compliant that is not.
+    rows = {}
+    for name, op in operations.items():
+      if await self._resolve(op) is None:
+        raise RuntimeError("%s is not resolvable: the graph cannot be read" % op)
+      rows[name] = await self.query(DBRequest(op, {}, context)) or []
+    return GraphRows(**rows)
+
+  async def _engine_queries(self) -> EngineQueries:
+    operations = {
+      "types": "db:contracts:primitives:type_read_all:1",
+      "tables": "db:contracts:db:physical_table_read_all:1",
+      "columns": "db:contracts:db:physical_column_read_all:1",
+      "indexes": "db:contracts:db:physical_index_read_all:1",
+      "index_columns": "db:contracts:db:physical_index_column_read_all:1",
+      "constraints": "db:contracts:db:physical_constraint_read_all:1",
+      "key_columns": "db:contracts:db:physical_key_column_read_all:1",
+      "reference_columns": "db:contracts:db:physical_reference_column_read_all:1",
+      "procedures": "db:contracts:db:physical_procedure_read_all:1",
+    }
+    return EngineQueries(**{name: await self._resolve(op) for name, op in operations.items()})
 
   def flush(self):
     self._registry.clear()

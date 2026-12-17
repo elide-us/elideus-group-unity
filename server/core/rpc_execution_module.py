@@ -17,8 +17,8 @@ from .security_operations_module import SecurityOperationsModule
 logger = logging.getLogger(__name__.split('.')[-1])
 
 # ----------------------------------------------------------------------------
-# RpcRequest, RpcResponse, RpcTool (future models): Defined here as stubs until
-# the Setup package generates Pydantic models from the database.
+# RpcRequest, RpcResponse, RpcToolField, RpcTool (future models): Defined here
+# as stubs until the Setup package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 
 class RpcRequest(BaseModel):
@@ -32,19 +32,35 @@ class RpcResponse(BaseModel):
   model: str
   result: str | None = None
   error: str | None = None
+  # What is wrong with the parameters, for MALFORMED_OP past both gates: the
+  # field and the fault, never a value.
+  detail: str | None = None
+
+
+# One input field: type is a JSON Schema type, default a JSON literal. A
+# record's own fields are nested; none on an object means it is untyped.
+class RpcToolField(BaseModel):
+  name: str
+  type: str
+  is_nullable: bool
+  is_collection: bool
+  default: str | None
+  fields: list["RpcToolField"]
 
 
 class RpcTool(BaseModel):
   name: str
   urn: str
-  notes: str | None
-  fields: list[str]
+  description: str
+  fields: list[RpcToolField]
 
 
 # One dispatchable function, as db:contracts:urn:function_read_all:1 and
 # read_grants:1 describe it. fields are the input model's fields other than
-# context, in order; roles and entitlements are the two gates (upper-case keys).
-# channels are the ones it is offered on (channel_read_all:1), none by default.
+# context, in order, typed from the model rows (model_field_read_all:1); roles
+# and entitlements are the two gates (upper-case keys). channels are the ones it
+# is offered on, each with what its clients are told (channel_read_all:1), none
+# by default.
 @dataclass(frozen=True)
 class RpcFunction:
   key_guid: str
@@ -53,11 +69,10 @@ class RpcFunction:
   function: str
   role: str
   output_model: str | None
-  fields: tuple[str, ...]
+  fields: tuple[RpcToolField, ...]
   roles: tuple[str, ...]
   entitlements: tuple[str, ...]
-  channels: tuple[str, ...]
-  notes: str | None
+  channels: dict[str, str]
 
 
 # ----------------------------------------------------------------------------
@@ -89,7 +104,8 @@ class RpcFunction:
 #      name through app.state.module_manager.get_by_name, to a public callable
 #                                              else UNKNOWN_TERM
 #   6. params is a JSON object whose keys are exactly the input fields other
-#      than context; a key named context      else MALFORMED_OP
+#      than context, each of its field's type, a record's fields the same way;
+#      a key named context                     else MALFORMED_OP, with detail
 #   7. fn(context, **params), awaited when it returns an awaitable
 #   8. the return serialized by the output-model rule: one result is
 #      {"element": x}, a list {"elements": [...]}; None is no result and the
@@ -124,6 +140,10 @@ VOID = "void"
 FAILED = "FAILED"
 # The module roles a URN may dispatch to: the public surfaces of a component.
 DISPATCHABLE_ROLES = ("MANAGER", "PRIMITIVE")
+# A primitive type's pub_json_type to what json.loads makes of it, and a
+# default's stored text to its value.
+JSON_TYPES = {"string": str, "integer": int, "number": (int, float), "boolean": bool, "object": dict, "array": list}
+JSON_DEFAULTS = {"string": str, "integer": int, "number": float, "boolean": lambda text: text == "True"}
 
 
 class RpcExecutionModule(BaseModule):
@@ -161,14 +181,17 @@ class RpcExecutionModule(BaseModule):
         roles.add(str(row["ref_role_guid"]).upper())
       if row.get("ref_entitlement_guid"):
         entitlements.add(str(row["ref_entitlement_guid"]).upper())
-    offers: dict[str, tuple[set[str], str | None]] = {}
+    offers: dict[str, dict[str, str]] = {}
     for row in await self._rows("db:contracts:urn:channel_read_all:1", context):
-      if row.get("key_guid") and row.get("ref_channel_enum_guid"):
-        offers.setdefault(str(row["key_guid"]).upper(), (set(), row.get("pub_notes")))[0].add(str(row["ref_channel_enum_guid"]).upper())
+      if row.get("key_guid") and row.get("ref_channel_enum_guid") and row.get("pub_description"):
+        offers.setdefault(str(row["key_guid"]).upper(), {})[str(row["ref_channel_enum_guid"]).upper()] = row["pub_description"]
+    models: dict[str, list[dict]] = {}
+    for row in await self._rows("db:contracts:modules:model_field_read_all:1", context):
+      models.setdefault(str(row.get("ref_model_guid") or "").upper(), []).append(row)
     functions: dict[str, RpcFunction] = {}
     duplicates: set[str] = set()
     for row in await self._rows("db:contracts:urn:function_read_all:1", context):
-      entry = self._entry(row, grants, offers)
+      entry = self._entry(row, grants, offers, models)
       if entry is None:
         continue
       if entry.urn in functions:
@@ -184,7 +207,7 @@ class RpcExecutionModule(BaseModule):
     else:
       logger.warning("No RPC functions loaded (empty registry or operation not found)")
 
-  def _entry(self, row: dict, grants: dict[str, tuple[set[str], set[str]]], offers: dict[str, tuple[set[str], str | None]]) -> RpcFunction | None:
+  def _entry(self, row: dict, grants: dict[str, tuple[set[str], set[str]]], offers: dict[str, dict[str, str]], models: dict[str, list[dict]]) -> RpcFunction | None:
     names = ("pub_domain", "pub_subdomain", "pub_name", "pub_module", "pub_function", "key_guid")
     if not all(isinstance(row.get(n), str) and row.get(n) for n in names) or not isinstance(row.get("pub_version"), int):
       logger.error("RPC registry: a function row is incomplete; it is not dispatchable")
@@ -201,10 +224,17 @@ class RpcExecutionModule(BaseModule):
     if not fields or fields[0] != CONTEXT_FIELD or fields.count(CONTEXT_FIELD) != 1 or len(set(fields)) != len(fields):
       logger.error("RPC registry: %s does not take context first; it is not dispatchable", urn)
       return None
+    try:
+      typed = self._fields(str(row.get("ref_input_model_guid") or "").upper(), models, ())[1:]
+    except Exception as e:
+      logger.error("RPC registry: %s has an input field with no JSON type (%s); it is not dispatchable", urn, e)
+      return None
+    if [f.name for f in typed] != fields[1:]:
+      logger.error("RPC registry: %s: the typed fields are not its field list; it is not dispatchable", urn)
+      return None
     output_model = row.get("pub_output_model")
     key = row["key_guid"].upper()
     roles, entitlements = grants.get(key, (set(), set()))
-    channels, notes = offers.get(key, (set(), None))
     return RpcFunction(
       key_guid=key,
       urn=urn,
@@ -212,22 +242,43 @@ class RpcExecutionModule(BaseModule):
       function=row["pub_function"],
       role=str(row.get("pub_role") or ""),
       output_model=output_model if isinstance(output_model, str) and output_model else None,
-      fields=tuple(fields[1:]),
+      fields=tuple(typed),
       roles=tuple(sorted(roles)),
       entitlements=tuple(sorted(entitlements)),
-      channels=tuple(sorted(channels)),
-      notes=notes,
+      channels=offers.get(key, {}),
     )
+
+  def _fields(self, model: str, models: dict[str, list[dict]], path: tuple[str, ...]) -> list[RpcToolField]:
+    # A record whose fields cannot be read is never passed unchecked.
+    if model in path:
+      raise ValueError("a model contains itself")
+    if path and not models.get(model):
+      raise ValueError("a nested model has no fields")
+    out = []
+    for row in sorted(models.get(model, []), key=lambda r: r["pub_ordinal"]):
+      nested = str(row.get("ref_type_model_guid") or "").upper()
+      kind = "object" if nested else row["pub_json_type"]
+      if not isinstance(kind, str) or kind not in JSON_TYPES:
+        raise ValueError("%s: %s" % (row["pub_name"], kind))
+      default = row.get("pub_default_value")
+      if default is not None:
+        default = json.dumps(JSON_DEFAULTS[kind](default))
+      # The caller's own context is the first field of every function and is
+      # never an input: its fields are not a client's business.
+      fields = self._fields(nested, models, path + (model,)) if nested and (path or row["pub_name"] != CONTEXT_FIELD) else []
+      out.append(RpcToolField(name=row["pub_name"], type=kind, is_nullable=row["pub_is_nullable"], is_collection=row["pub_is_collection"], default=default, fields=fields))
+    return out
 
   def registered(self, urn: str) -> bool:
     return isinstance(urn, str) and urn in self._functions
 
   async def tools(self, context: SecurityContext) -> list[RpcTool]:
     decoration = await self._security.resolve_decoration(context)
+    channel = context.ref_channel_enum_guid.upper()
     return [
-      RpcTool(name=entry.urn.removeprefix(NAMESPACE + ":").replace(":", "_"), urn=entry.urn, notes=entry.notes, fields=list(entry.fields))
+      RpcTool(name=entry.urn.removeprefix(NAMESPACE + ":").replace(":", "_"), urn=entry.urn, description=entry.channels[channel], fields=list(entry.fields))
       for _, entry in sorted(self._functions.items())
-      if context.ref_channel_enum_guid.upper() in entry.channels
+      if channel in entry.channels
       and self._security.evaluate(decoration, list(entry.roles), list(entry.entitlements)) is True
     ]
 
@@ -272,9 +323,9 @@ class RpcExecutionModule(BaseModule):
       return await self._refuse(context, "UNKNOWN_TERM", subject, correlation)
 
     # 6. The parameters: exactly the input fields other than context.
-    params = self._params(request.params, entry)
+    params, fault = self._params(request.params, entry)
     if params is None:
-      return await self._refuse(context, "MALFORMED_OP", subject, correlation)
+      return await self._refuse(context, "MALFORMED_OP", subject, correlation, fault)
 
     # 7. The call, under the caller's context.
     try:
@@ -300,7 +351,7 @@ class RpcExecutionModule(BaseModule):
       logger.error("RPC %r returned a result that does not serialize (%s): %s", subject, correlation, type(e).__name__)
       return RpcResponse(ok=False, model=VOID, result=None, error=FAILED)
 
-  async def _refuse(self, context: SecurityContext | None, reason: str, subject: str, correlation: str) -> RpcResponse:
+  async def _refuse(self, context: SecurityContext | None, reason: str, subject: str, correlation: str, detail: str | None = None) -> RpcResponse:
     # The denial row first, then the answer. deny() logs its own write
     # failure; nothing here raises.
     try:
@@ -309,8 +360,8 @@ class RpcExecutionModule(BaseModule):
       await self._kernel_security.deny(context, LAYER, reason, subject)
     except Exception as e:
       logger.error("RPC denial write failed (%s %s): %s", LAYER, reason, type(e).__name__)
-    logger.warning("RPC refused %r (%s): %s", subject[:256], correlation, reason)
-    return RpcResponse(ok=False, model=VOID, result=None, error=reason)
+    logger.warning("RPC refused %r (%s): %s%s", subject[:256], correlation, reason, " (%s)" % detail if detail else "")
+    return RpcResponse(ok=False, model=VOID, result=None, error=reason, detail=detail)
 
   def _parses(self, urn: str) -> bool:
     if not isinstance(urn, str):
@@ -335,16 +386,42 @@ class RpcExecutionModule(BaseModule):
     except Exception:
       return None
 
-  def _params(self, text: str, entry: RpcFunction) -> dict | None:
+  def _params(self, text: str, entry: RpcFunction) -> tuple[dict | None, str | None]:
+    # The parameters, or what is wrong with them.
     try:
       params = json.loads(text) if isinstance(text, str) else None
     except Exception:
-      return None
-    if not isinstance(params, dict) or CONTEXT_FIELD in params:
-      return None
-    if set(params) != set(entry.fields):
-      return None
-    return params
+      return None, "the parameters are not JSON"
+    fault = self._fault(entry.fields, params, "")
+    return (None, fault) if fault else (params, None)
+
+  def _fault(self, fields: tuple[RpcToolField, ...] | list[RpcToolField], given, path: str) -> str | None:
+    # A name the caller sent is cut short; a value is never repeated.
+    if not isinstance(given, dict):
+      return "%s is not an object" % (path.rstrip(".") or "the parameters")
+    known = {f.name for f in fields}
+    for name in given:
+      if name not in known:
+        return "unknown field %s%r" % (path, name[:64])
+    for f in fields:
+      name = path + f.name
+      if f.name not in given:
+        return "%s is missing" % name
+      value = given[f.name]
+      if value is None:
+        if not f.is_nullable:
+          return "%s is null" % name
+        continue
+      if f.is_collection and not isinstance(value, list):
+        return "%s is not a list" % name
+      for i, element in enumerate(value if f.is_collection else [value]):
+        place = "%s[%d]" % (name, i) if f.is_collection else name
+        if not isinstance(element, JSON_TYPES[f.type]) or (isinstance(element, bool) and f.type != "boolean"):
+          return "%s is not of type %s" % (place, f.type)
+        fault = self._fault(f.fields, element, place + ".") if f.fields else None
+        if fault:
+          return fault
+    return None
 
   def _response(self, entry: RpcFunction, result) -> RpcResponse:
     if result is None:

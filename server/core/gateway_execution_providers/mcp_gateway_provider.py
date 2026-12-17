@@ -106,14 +106,46 @@ class McpGatewayProvider(RpcGatewayProvider):
 
   async def _list_tools(self) -> list[types.Tool]:
     return [
-      types.Tool(name=tool["name"], description=tool["notes"], inputSchema={
-        "type": "object",
-        "properties": {field: {} for field in tool["fields"]},
-        "required": tool["fields"],
-        "additionalProperties": False,
-      })
+      types.Tool(name=tool["name"], description=tool["description"], inputSchema=self._object(tool["fields"]))
       for tool in self._server.request_context.request.state.tools
     ]
+
+  def _object(self, fields: list[dict]) -> dict:
+    return {
+      "type": "object",
+      "properties": {field["name"]: self._schema(field) for field in fields},
+      "required": [field["name"] for field in fields if not self._optional(field)],
+      "additionalProperties": False,
+    }
+
+  def _schema(self, field: dict) -> dict:
+    schema = self._object(field["fields"]) if field["fields"] else {"type": field["type"]}
+    if field["is_collection"]:
+      schema = {"type": "array", "items": schema}
+    if field["is_nullable"]:
+      schema = {**schema, "type": [schema["type"], "null"]}
+    if field["default"] is not None:
+      schema["default"] = json.loads(field["default"])
+    return schema
+
+  # RPC takes exactly the declared fields. A client may leave out what is
+  # nullable or has a default, so what it left out is filled here, in records too.
+  def _optional(self, field: dict) -> bool:
+    return field["is_nullable"] or field["default"] is not None
+
+  def _filled(self, fields: list[dict], given):
+    if not isinstance(given, dict):
+      return given
+    out = dict(given)
+    for field in fields:
+      name = field["name"]
+      if name not in out:
+        if self._optional(field):
+          out[name] = None if field["default"] is None else json.loads(field["default"])
+      elif field["fields"]:
+        value = out[name]
+        out[name] = [self._filled(field["fields"], v) for v in value] if field["is_collection"] and isinstance(value, list) else self._filled(field["fields"], value)
+    return out
 
   async def _call_tool(self, name: str, arguments: dict) -> types.CallToolResult:
     state = self._server.request_context.request.state
@@ -121,9 +153,9 @@ class McpGatewayProvider(RpcGatewayProvider):
     if tool is None:
       logger.warning("MCP tool %r is not offered to the caller", name[:128])
       return self._result("UNKNOWN_TERM", True)
-    response = await self.handle(self._request(tool["urn"], arguments, str(uuid.uuid4()).upper(), state.credential))
+    response = await self.handle(self._request(tool["urn"], self._filled(tool["fields"], arguments), str(uuid.uuid4()).upper(), state.credential))
     if not response.ok:
-      return self._result(response.error, True)
+      return self._result("%s: %s" % (response.error, response.detail) if response.detail else response.error, True)
     return self._result(response.result if response.result is not None else "null", False)
 
   def _request(self, urn: str, params: dict, correlation_key: str, credential: str | None) -> IoRequest:

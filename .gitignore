@@ -1,3 +1,6 @@
+# MCP Server Registration SQL file
+mcp_reg.sql
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

@@ -31,6 +31,7 @@ class IoResponse(BaseModel):
   model: str
   result: str | None = None
   error: str | None = None
+  detail: str | None = None
 
 
 class DiscordGuild(BaseModel):
