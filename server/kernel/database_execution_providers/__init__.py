@@ -2,9 +2,95 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Any
 
+from pydantic import BaseModel
+
 from server.kernel import BaseWorker, BaseProvider, SecurityContext
 
 logger = logging.getLogger(__name__.split('.')[-1])
+
+# ----------------------------------------------------------------------------
+# EngineQueries, EngineStructure and its parts (future models): Defined here as
+# stubs until the Setup package generates Pydantic models from the database.
+# ----------------------------------------------------------------------------
+# EngineQueries is the text of the catalogue reads, resolved from db_operations
+# for the active engine: no provider carries SQL. EngineStructure is what every
+# engine answers, in the type graph's own terms: type names are
+# primitives_types, kinds are constraint_kind, dispositions are
+# constraint_disposition. Nothing above a provider sees an engine's word.
+# ----------------------------------------------------------------------------
+
+class EngineQueries(BaseModel):
+  types: str
+  tables: str
+  columns: str
+  indexes: str
+  index_columns: str
+  constraints: str
+  key_columns: str
+  reference_columns: str
+  procedures: str
+
+
+# type is None where the type graph has no type for the engine's: whoever needs
+# the column refuses it, and the tables nobody declares stay readable.
+class EngineColumn(BaseModel):
+  name: str
+  type: str | None
+  engine_type: str
+  position: int
+  is_nullable: bool
+  default: str | None
+  max_length: int | None
+
+
+class EngineIndexColumn(BaseModel):
+  name: str
+  ordinal: int
+
+
+class EngineIndex(BaseModel):
+  name: str
+  is_unique: bool
+  is_clustered: bool
+  columns: list[EngineIndexColumn]
+
+
+class EngineConstraintColumn(BaseModel):
+  name: str
+  ordinal: int
+  referenced: str | None
+
+
+class EngineConstraint(BaseModel):
+  name: str
+  kind: str
+  referenced_table: str | None
+  expression: str | None
+  is_clustered: bool
+  delete_disposition: int | None
+  columns: list[EngineConstraintColumn]
+
+
+# A table and a procedure are named <schema>.<name>. is_tool_support marks what
+# the engine's own tools put there; the caller decides what to do with it.
+class EngineTable(BaseModel):
+  name: str
+  is_tool_support: bool
+  columns: list[EngineColumn]
+  indexes: list[EngineIndex]
+  constraints: list[EngineConstraint]
+
+
+class EngineProcedure(BaseModel):
+  name: str
+  is_tool_support: bool
+  body: str
+
+
+class EngineStructure(BaseModel):
+  tables: list[EngineTable]
+  procedures: list[EngineProcedure]
+
 
 # ----------------------------------------------------------------------------
 # BaseDatabaseTransactionProvider
@@ -18,6 +104,9 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # under. Nothing is sent to the database for it. The provider is where a
 # table flagged in the audit setup is logged with that context; that logging
 # is not built, and until it is the key is carried and unused here.
+#
+# reflect reads the engine's catalogue and translates it: the one place that
+# knows what an engine calls a type, a length or a default. It reads only.
 # ----------------------------------------------------------------------------
 
 class BaseDatabaseTransactionProvider(BaseProvider):
@@ -38,6 +127,10 @@ class BaseDatabaseTransactionProvider(BaseProvider):
 
   @abstractmethod
   async def execute(self, query: str, params: tuple | None, context_guid: str) -> int:
+    pass
+
+  @abstractmethod
+  async def reflect(self, queries: EngineQueries, context_guid: str) -> EngineStructure:
     pass
 
 

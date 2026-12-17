@@ -1,11 +1,13 @@
 from __future__ import annotations
-import os, sys, json, gzip, uuid, re, ast, shutil, asyncio
+import os, sys, json, gzip, uuid, re, shutil, asyncio
 from datetime import datetime, timezone
 
 # The kernel carries the database schema version; the installer stamps it.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from server.kernel import DATABASE_VERSION
-from server.helpers import pascal_to_snake, snake_to_pascal
+from server.kernel.database_execution_module import GraphRows, Reflection, package_order, read_sources
+from server.kernel.database_execution_providers import EngineQueries, EngineStructure
+from server.kernel.database_execution_providers.mssql_transaction_provider import MssqlTransactionProvider
 
 import dotenv
 
@@ -202,8 +204,11 @@ def _generate_alias(name: str, taken: set[str]) -> str:
 # populate
 # =============================================================================
 #
-# Reads the live database via INFORMATION_SCHEMA and sys.*, populates the
-# db_* cluster with rows describing every table in KERNEL_SCHEMA and
+# Takes the engine's report of itself from the transaction provider (the
+# catalogue reads are db_operations rows; the provider translates) and the
+# module graph from DatabaseExecutionModule's Reflection, and writes both. The
+# server answers MCP from the same two, so neither is repeated here.
+# The db_* cluster gets rows describing every table in KERNEL_SCHEMA and
 # MANIFEST_SCHEMA, minus tool-support tables: the ones SSMS files under
 # "System Tables", marked by the extended property
 # microsoft_database_tools_support (e.g. dbo.sysdiagrams). Skips are printed.
@@ -219,8 +224,11 @@ def _generate_alias(name: str, taken: set[str]) -> str:
 #                      sys.foreign_keys.delete_referential_action, whose 0..3
 #                      numbering is the constraint_disposition enum)
 #   6. Constr cols  -> db_constraints_columns
-#   7. Modules      -> modules_* from the Python source (see
-#                      "populate: modules" below)
+#   7. Modules      -> modules_* from the Python source, and
+#                      modules_db_operations, the operations each one names
+#
+# Ownership is DECLARED: a row that exists keeps its package. A new column,
+# index or constraint goes to its table's package, a new table to the kernel.
 #
 # Idempotent via MERGE on deterministic key_guid. The pass flags
 # (pub_exclude_element, pub_delete_disposition) are derived: every populate
@@ -284,50 +292,40 @@ async def _check_parked_ordinals(conn, table: str) -> None:
       '%s: %d row(s) the catalogue no longer has, left parked (negative ordinal); '
       'the migration that dropped them must declare them:\n%s' % (table, len(rows), '\n'.join(lines)))
 
-async def _load_type_lookup(conn) -> tuple[dict[str, str], dict[str, str]]:
-  """Reads primitives_types and returns two lookups:
-     1. {pub_mssql_sys_type: pub_name} — direct sys.types -> contracts mapping
-     2. {pub_name: key_guid}
-  Types whose pub_mssql_sys_type is NULL are reached only through
-  _resolve_type_name's disambiguation rules.
-  """
-  rows = await _query_json(
-    conn,
-    f"SELECT pub_name, pub_mssql_sys_type, key_guid FROM {_kt('primitives_types')} FOR JSON PATH, INCLUDE_NULL_VALUES"
-  )
-  base_to_name: dict[str, str] = {}
-  name_to_guid: dict[str, str] = {}
-  for r in rows:
-    name_to_guid[r['pub_name']] = r['key_guid']
-    if r['pub_mssql_sys_type'] is not None:
-      base_to_name[r['pub_mssql_sys_type']] = r['pub_name']
-  return base_to_name, name_to_guid
+async def _load_type_lookup(conn) -> dict[str, str]:
+  """{pub_name: key_guid} of primitives_types."""
+  rows = await _query_json(conn, f"SELECT pub_name, key_guid FROM {_kt('primitives_types')} FOR JSON PATH")
+  return {r['pub_name']: r['key_guid'] for r in rows}
 
 
-def _resolve_type_name(base_to_name: dict[str, str], sys_type: str,
-                       max_length: int | None, precision: int | None,
-                       scale: int | None, is_identity: bool) -> str:
-  """Resolves a sys.columns type description to a primitives_types
-  pub_name. Handles the cases that aren't 1:1 lookups: identity, decimal
-  precision/scale variants, and nvarchar(MAX) -> TEXT."""
-  st = sys_type.lower()
-  if st == 'bigint' and is_identity:
-    return 'INT64_IDENTITY'
-  if st in ('decimal', 'numeric'):
-    if precision == 19 and scale == 5:
-      return 'DECIMAL_19_5'
-    if precision == 28 and scale == 12:
-      return 'DECIMAL_28_12'
-    if precision == 38 and scale == 18:
-      return 'DECIMAL_38_18'
-    raise ValueError('unsupported decimal precision/scale: (%s,%s)' % (precision, scale))
-  if st == 'nvarchar' and max_length == -1:
-    return 'TEXT'
-  if st == 'varbinary' and max_length == -1:
-    return 'BINARY'
-  if st in base_to_name:
-    return base_to_name[st]
-  raise ValueError('unmapped sys_type: %s (no primitives_types row with matching pub_mssql_type)' % sys_type)
+class _ConsoleProvider(MssqlTransactionProvider):
+  """The transaction provider over the REPL's one connection instead of a pool."""
+  def __init__(self, conn):
+    super().__init__('')
+    self._conn = conn
+
+  async def query(self, query: str, params: tuple | None, context_guid: str):
+    return await _query_json(self._conn, query, params or ()) or None
+
+
+async def _engine_structure(conn) -> EngineStructure:
+  """The engine's report, through the queries the database holds for it."""
+  names = {'types': 'db:contracts:primitives:type_read_all:1', 'key_columns': 'db:contracts:db:physical_key_column_read_all:1',
+           'reference_columns': 'db:contracts:db:physical_reference_column_read_all:1'}
+  for kind in ('table', 'column', 'index', 'index_column', 'constraint', 'procedure'):
+    names['indexes' if kind == 'index' else kind + 's'] = 'db:contracts:db:physical_%s_read_all:1' % kind
+  rows = await _query_json(conn, 'SELECT [do].[pub_op], [do].[pub_query_mssql] FROM %s AS [do] FOR JSON PATH' % _kt('db_operations'))
+  texts = {r['pub_op']: r.get('pub_query_mssql') for r in rows}
+  missing = sorted(op for op in names.values() if not texts.get(op))
+  if missing:
+    raise RuntimeError('db_operations: no query text for %s; apply the migration first' % ', '.join(missing))
+  return await _ConsoleProvider(conn).reflect(EngineQueries(**{k: texts[op] for k, op in names.items()}), '')
+
+
+async def _declared_packages(conn, table: str) -> dict[str, str]:
+  """{key_guid: package} of the rows a table holds already."""
+  rows = await _query_json(conn, 'SELECT [key_guid], [ref_package_guid] FROM %s WHERE [ref_package_guid] IS NOT NULL FOR JSON PATH' % _kt(table))
+  return {r['key_guid'].upper(): r['ref_package_guid'].upper() for r in rows}
 
 
 # Columns the install pipeline sets itself: ownership is injected into every
@@ -343,7 +341,7 @@ PIPELINE_COLUMNS = ('ref_package_guid', 'pub_is_sealed', 'pub_last_version')
 REFLECTED_TABLES = ('db_tables', 'db_columns', 'db_indexes',
                     'db_indexes_columns', 'db_constraints', 'db_constraints_columns',
                     'modules', 'modules_models', 'modules_models_fields',
-                    'modules_functions', 'modules_dependencies')
+                    'modules_functions', 'modules_dependencies', 'modules_db_operations')
 
 
 def _excluded_from_seed(column_name: str) -> bool:
@@ -381,35 +379,19 @@ def _seed_order(tables: list[str], edges: list[tuple[str, str]]) -> dict[str, in
   return {t: i + 1 for i, t in enumerate(ranked)}
 
 
-async def _populate_tables(conn) -> dict[str, str]:
-  # ORDER BY ensures alphabetical processing so alias assignment is
+async def _populate_tables(conn, structure: EngineStructure) -> dict[str, tuple[str, str]]:
+  """Merges the tables; returns {schema.name: (key, package)}."""
+  # ORDER ensures alphabetical processing so alias assignment is
   # deterministic across runs against the same set of tables.
-  rows = await _query_json(
-    conn,
-    """SELECT
-         s.name AS pub_schema,
-         t.name AS pub_name,
-         CASE WHEN EXISTS (
-           SELECT 1 FROM sys.extended_properties ep
-           WHERE ep.class = 1 AND ep.major_id = t.object_id AND ep.minor_id = 0
-             AND ep.name = 'microsoft_database_tools_support'
-         ) THEN 1 ELSE 0 END AS sys_is_tool_support
-       FROM sys.tables t
-       JOIN sys.schemas s ON t.schema_id = s.schema_id
-       ORDER BY s.name, t.name
-       FOR JSON PATH"""
-  )
-  kept: list[dict] = []
-  for r in rows:
-    natural = '%s.%s' % (r['pub_schema'], r['pub_name'])
-    if r['pub_schema'] not in (KERNEL_SCHEMA, MANIFEST_SCHEMA):
-      print('  skipped %s: schema is not %s or %s' % (natural, KERNEL_SCHEMA, MANIFEST_SCHEMA))
-    elif r['sys_is_tool_support']:
-      print('  skipped %s: microsoft_database_tools_support' % natural)
+  kept = []
+  for t in sorted(structure.tables, key=lambda t: t.name.split('.')):
+    if t.name.split('.')[0] not in (KERNEL_SCHEMA, MANIFEST_SCHEMA):
+      print('  skipped %s: schema is not %s or %s' % (t.name, KERNEL_SCHEMA, MANIFEST_SCHEMA))
+    elif t.is_tool_support:
+      print('  skipped %s: microsoft_database_tools_support' % t.name)
     else:
-      kept.append(r)
-  rows = kept
-  guids: dict[str, str] = {}
+      kept.append(t)
+  tables: dict[str, tuple[str, str]] = {}
   # An alias is DECLARED once it exists: a table that has a row keeps its
   # alias, so a new table can never take an alias the stored queries,
   # procedures and constraint names already use. Only a table with no row
@@ -417,48 +399,28 @@ async def _populate_tables(conn) -> dict[str, str]:
   existing = await _query_json(conn, 'SELECT [key_guid], [pub_alias] FROM %s FOR JSON PATH' % _kt('db_tables'))
   declared_aliases = {e['key_guid'].upper(): e['pub_alias'] for e in existing if e.get('pub_alias')}
   taken_aliases: set[str] = set(declared_aliases.values())
-  for r in rows:
-    natural = '%s.%s' % (r['pub_schema'], r['pub_name'])
-    g = _guid('db_tables', natural)
+  owners = await _declared_packages(conn, 'db_tables')
+  for t in kept:
+    schema, name = t.name.split('.')
+    g = _guid('db_tables', t.name)
     alias = declared_aliases.get(g)
     if alias is None:
-      alias = _generate_alias(r['pub_name'], taken_aliases)
+      alias = _generate_alias(name, taken_aliases)
     taken_aliases.add(alias)
+    tables[t.name] = (g, owners.get(g, KERNEL_GUID))
     await _merge(conn, 'db_tables', 'key_guid', {
       'key_guid': g,
-      'ref_package_guid': KERNEL_GUID,
-      'pub_name': r['pub_name'],
-      'pub_schema': r['pub_schema'],
+      'ref_package_guid': tables[t.name][1],
+      'pub_name': name,
+      'pub_schema': schema,
       'pub_alias': alias,
     })
-    guids[natural] = g
-  print('  tables: %d' % len(guids))
-  return guids
+  print('  tables: %d' % len(tables))
+  return tables
 
 
-async def _populate_columns(conn, table_guids: dict[str, str],
-                            base_to_name: dict[str, str],
+async def _populate_columns(conn, structure: EngineStructure, tables: dict[str, tuple[str, str]],
                             name_to_guid: dict[str, str]) -> dict[str, str]:
-  rows = await _query_json(
-    conn,
-    """SELECT
-         s.name AS pub_schema,
-         t.name AS pub_table,
-         c.name AS pub_name,
-         ty.name AS sys_type,
-         c.max_length AS sys_max_length,
-         c.precision AS sys_precision,
-         c.scale AS sys_scale,
-         c.is_nullable AS pub_is_nullable,
-         c.is_identity AS sys_is_identity,
-         c.column_id AS pub_ordinal,
-         OBJECT_DEFINITION(c.default_object_id) AS pub_default_value
-       FROM sys.columns c
-       JOIN sys.tables t ON c.object_id = t.object_id
-       JOIN sys.schemas s ON t.schema_id = s.schema_id
-       JOIN sys.types ty ON c.user_type_id = ty.user_type_id
-       FOR JSON PATH, INCLUDE_NULL_VALUES"""
-  )
   guids: dict[str, str] = {}
   # The ordinal is DECLARED (Aaron 2026-11-02: the query ordering, never the
   # current layout). A column row that exists keeps its pub_ordinal; the
@@ -474,51 +436,38 @@ async def _populate_columns(conn, table_guids: dict[str, str],
   declared = {d['key_guid'].upper(): abs(d['pub_ordinal']) for d in declared_rows}
   declared_tables = {d['ref_table_guid'].upper() for d in declared_rows}
   excluded = {d['key_guid'].upper() for d in declared_rows if d['pub_exclude_element']}
+  owners = await _declared_packages(conn, 'db_columns')
   undeclared: list[str] = []
   await _park_ordinals(conn, 'db_columns')
-  for r in rows:
-    table_natural = '%s.%s' % (r['pub_schema'], r['pub_table'])
-    table_guid = table_guids.get(table_natural)
-    if not table_guid:
+  for t in structure.tables:
+    if t.name not in tables:
       continue
-    column_guid = _guid('db_columns', '%s.%s' % (table_natural, r['pub_name']))
-    if column_guid in declared:
-      ordinal = declared[column_guid]
-    elif table_guid.upper() in declared_tables:
-      undeclared.append('%s.%s (physical column_id %d)' % (table_natural, r['pub_name'], r['pub_ordinal']))
-      continue
-    else:
-      ordinal = r['pub_ordinal']
-    type_name = _resolve_type_name(
-      base_to_name, r['sys_type'], r['sys_max_length'], r['sys_precision'], r['sys_scale'], bool(r['sys_is_identity'])
-    )
-    type_guid = name_to_guid[type_name]
-    max_length = None
-    st = r['sys_type'].lower()
-    if st in ('nvarchar', 'nchar') and r['sys_max_length'] != -1:
-      max_length = r['sys_max_length'] // 2
-    elif st in ('varchar', 'char', 'varbinary', 'binary') and r['sys_max_length'] != -1:
-      max_length = r['sys_max_length']
-    column_natural = '%s.%s.%s' % (r['pub_schema'], r['pub_table'], r['pub_name'])
-    g = _guid('db_columns', column_natural)
-    default_value = r['pub_default_value']
-    if default_value and default_value.startswith('(') and default_value.endswith(')'):
-      default_value = default_value[1:-1]
-      if default_value.startswith('(') and default_value.endswith(')'):
-        default_value = default_value[1:-1]
-    await _merge(conn, 'db_columns', 'key_guid', {
-      'key_guid': g,
-      'ref_table_guid': table_guid,
-      'ref_type_guid': type_guid,
-      'ref_package_guid': KERNEL_GUID,
-      'pub_name': r['pub_name'],
-      'pub_ordinal': ordinal,
-      'pub_is_nullable': int(bool(r['pub_is_nullable'])),
-      'pub_default_value': default_value,
-      'pub_max_length': max_length,
-      'pub_exclude_element': int(_excluded_from_seed(r['pub_name']) or column_guid in excluded),
-    })
-    guids[column_natural] = g
+    table_guid, table_owner = tables[t.name]
+    for c in t.columns:
+      natural = '%s.%s' % (t.name, c.name)
+      g = _guid('db_columns', natural)
+      if g in declared:
+        ordinal = declared[g]
+      elif table_guid in declared_tables:
+        undeclared.append('%s (physical column_id %d)' % (natural, c.position))
+        continue
+      else:
+        ordinal = c.position
+      if c.type is None:
+        raise RuntimeError('%s: the type graph has no type for %s' % (natural, c.engine_type))
+      await _merge(conn, 'db_columns', 'key_guid', {
+        'key_guid': g,
+        'ref_table_guid': table_guid,
+        'ref_type_guid': name_to_guid[c.type],
+        'ref_package_guid': owners.get(g, table_owner),
+        'pub_name': c.name,
+        'pub_ordinal': ordinal,
+        'pub_is_nullable': int(c.is_nullable),
+        'pub_default_value': c.default,
+        'pub_max_length': c.max_length,
+        'pub_exclude_element': int(_excluded_from_seed(c.name) or g in excluded),
+      })
+      guids[natural] = g
   if undeclared:
     raise RuntimeError(
       'db_columns: %d physical column(s) have no declaration on a declared table; '
@@ -529,287 +478,116 @@ async def _populate_columns(conn, table_guids: dict[str, str],
   return guids
 
 
-async def _populate_indexes(conn, table_guids: dict[str, str]) -> dict[str, str]:
-  rows = await _query_json(
-    conn,
-    """SELECT
-         s.name AS pub_schema,
-         t.name AS pub_table,
-         i.name AS pub_name,
-         i.is_unique AS pub_is_unique,
-         CASE WHEN i.type = 1 THEN 1 ELSE 0 END AS pub_is_clustered
-       FROM sys.indexes i
-       JOIN sys.tables t ON i.object_id = t.object_id
-       JOIN sys.schemas s ON t.schema_id = s.schema_id
-       WHERE i.is_primary_key = 0
-         AND i.is_unique_constraint = 0
-         AND i.name IS NOT NULL
-       FOR JSON PATH"""
-  )
-  guids: dict[str, str] = {}
-  for r in rows:
-    table_natural = '%s.%s' % (r['pub_schema'], r['pub_table'])
-    table_guid = table_guids.get(table_natural)
-    if not table_guid:
+async def _populate_indexes(conn, structure: EngineStructure, tables: dict[str, tuple[str, str]], column_guids: dict[str, str]) -> None:
+  owners, column_owners = await _declared_packages(conn, 'db_indexes'), await _declared_packages(conn, 'db_indexes_columns')
+  indexes = columns = 0
+  for t in structure.tables:
+    if t.name not in tables:
       continue
-    natural = '%s.%s.%s' % (r['pub_schema'], r['pub_table'], r['pub_name'])
-    g = _guid('db_indexes', natural)
-    await _merge(conn, 'db_indexes', 'key_guid', {
-      'key_guid': g,
-      'ref_table_guid': table_guid,
-      'ref_package_guid': KERNEL_GUID,
-      'pub_name': r['pub_name'],
-      'pub_is_unique': int(bool(r['pub_is_unique'])),
-      'pub_is_clustered': int(bool(r['pub_is_clustered'])),
-    })
-    guids[natural] = g
-  print('  indexes: %d' % len(guids))
-  return guids
+    table_guid, table_owner = tables[t.name]
+    for i in t.indexes:
+      natural = '%s.%s' % (t.name, i.name)
+      g = _guid('db_indexes', natural)
+      await _merge(conn, 'db_indexes', 'key_guid', {
+        'key_guid': g,
+        'ref_table_guid': table_guid,
+        'ref_package_guid': owners.get(g, table_owner),
+        'pub_name': i.name,
+        'pub_is_unique': int(i.is_unique),
+        'pub_is_clustered': int(i.is_clustered),
+      })
+      indexes += 1
+      for c in i.columns:
+        key = _guid('db_indexes_columns', '%s.%s' % (natural, c.name))
+        await _merge(conn, 'db_indexes_columns', 'key_guid', {
+          'key_guid': key,
+          'ref_index_guid': g,
+          'ref_column_guid': column_guids['%s.%s' % (t.name, c.name)],
+          'ref_package_guid': column_owners.get(key, owners.get(g, table_owner)),
+          'pub_ordinal': c.ordinal,
+        })
+        columns += 1
+  print('  indexes: %d' % indexes)
+  print('  index_columns: %d' % columns)
 
 
-async def _populate_index_columns(conn, index_guids: dict[str, str], column_guids: dict[str, str]) -> int:
-  rows = await _query_json(
-    conn,
-    """SELECT
-         s.name AS pub_schema,
-         t.name AS pub_table,
-         i.name AS pub_index,
-         c.name AS pub_column,
-         ic.key_ordinal AS pub_ordinal
-       FROM sys.index_columns ic
-       JOIN sys.indexes i ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-       JOIN sys.tables t ON ic.object_id = t.object_id
-       JOIN sys.schemas s ON t.schema_id = s.schema_id
-       JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
-       WHERE i.is_primary_key = 0
-         AND i.is_unique_constraint = 0
-         AND i.name IS NOT NULL
-       FOR JSON PATH"""
-  )
-  count = 0
-  for r in rows:
-    index_natural = '%s.%s.%s' % (r['pub_schema'], r['pub_table'], r['pub_index'])
-    column_natural = '%s.%s.%s' % (r['pub_schema'], r['pub_table'], r['pub_column'])
-    index_guid = index_guids.get(index_natural)
-    column_guid = column_guids.get(column_natural)
-    if not (index_guid and column_guid):
-      continue
-    g = _guid('db_indexes_columns', '%s.%s' % (index_natural, r['pub_column']))
-    await _merge(conn, 'db_indexes_columns', 'key_guid', {
-      'key_guid': g,
-      'ref_index_guid': index_guid,
-      'ref_column_guid': column_guid,
-      'ref_package_guid': KERNEL_GUID,
-      'pub_ordinal': r['pub_ordinal'],
-    })
-    count += 1
-  print('  index_columns: %d' % count)
-  return count
-
-
-async def _populate_constraints(conn, table_guids: dict[str, str]) -> dict[str, str]:
-  enum_rows = await _query_json(
-    conn,
-    f"""SELECT e.pub_name, e.key_guid
-       FROM {_kt('primitives_enums')} e
-       JOIN {_kt('primitives_enums_types')} et ON e.ref_enum_type_guid = et.key_guid
-       WHERE et.pub_name = 'constraint_kind'
-       FOR JSON PATH"""
-  )
-  kind_guids = {r['pub_name']: r['key_guid'] for r in enum_rows}
-  rows = await _query_json(
-    conn,
-    """SELECT
-         s.name AS pub_schema,
-         t.name AS pub_table,
-         k.name AS pub_name,
-         k.type_desc AS sys_kind,
-         rs.name AS ref_schema,
-         rt.name AS ref_table_name,
-         k.delete_action AS pub_delete_disposition,
-         k.is_clustered AS pub_is_clustered,
-         k.definition AS pub_expression
-       FROM (
-         SELECT kc.object_id, kc.parent_object_id, kc.name, 'PRIMARY_KEY' AS type_desc, NULL AS referenced_object_id, NULL AS delete_action, CASE WHEN i.type = 1 THEN 1 ELSE 0 END AS is_clustered, NULL AS definition FROM sys.key_constraints kc JOIN sys.indexes i ON i.object_id = kc.parent_object_id AND i.index_id = kc.unique_index_id WHERE kc.type='PK'
-         UNION ALL
-         SELECT kc.object_id, kc.parent_object_id, kc.name, 'UNIQUE'      AS type_desc, NULL,                       NULL,                      CASE WHEN i.type = 1 THEN 1 ELSE 0 END, NULL FROM sys.key_constraints kc JOIN sys.indexes i ON i.object_id = kc.parent_object_id AND i.index_id = kc.unique_index_id WHERE kc.type='UQ'
-         UNION ALL
-         SELECT object_id, parent_object_id, name, 'FOREIGN_KEY' AS type_desc, referenced_object_id,       delete_referential_action, 0, NULL FROM sys.foreign_keys
-         UNION ALL
-         SELECT object_id, parent_object_id, name, 'CHECK'       AS type_desc, NULL,                       NULL,                      0, definition FROM sys.check_constraints
-       ) k
-       JOIN sys.tables t ON k.parent_object_id = t.object_id
-       JOIN sys.schemas s ON t.schema_id = s.schema_id
-       LEFT JOIN sys.tables rt ON k.referenced_object_id = rt.object_id
-       LEFT JOIN sys.schemas rs ON rt.schema_id = rs.schema_id
-       FOR JSON PATH, INCLUDE_NULL_VALUES"""
-  )
-  guids: dict[str, str] = {}
-  for r in rows:
-    table_natural = '%s.%s' % (r['pub_schema'], r['pub_table'])
-    table_guid = table_guids.get(table_natural)
-    if not table_guid:
-      continue
-    kind_guid = kind_guids.get(r['sys_kind'])
-    if not kind_guid:
-      continue
-    ref_table_guid = None
-    if r.get('ref_table_name'):
-      ref_natural = '%s.%s' % (r['ref_schema'], r['ref_table_name'])
-      ref_table_guid = table_guids.get(ref_natural)
-    natural = '%s.%s.%s' % (r['pub_schema'], r['pub_table'], r['pub_name'])
-    g = _guid('db_constraints', natural)
-    await _merge(conn, 'db_constraints', 'key_guid', {
-      'key_guid': g,
-      'ref_table_guid': table_guid,
-      'ref_kind_enum_guid': kind_guid,
-      'ref_referenced_table_guid': ref_table_guid,
-      'ref_package_guid': KERNEL_GUID,
-      'pub_name': r['pub_name'],
-      'pub_expression': r['pub_expression'],
-      'pub_is_clustered': int(bool(r['pub_is_clustered'])),
-      'pub_delete_disposition': r['pub_delete_disposition'],
-    })
-    guids[natural] = g
-  print('  constraints: %d' % len(guids))
-  return guids
-
-
-async def _populate_constraint_columns(conn, constraint_guids: dict[str, str], column_guids: dict[str, str]) -> int:
-  pk_uq_rows = await _query_json(
-    conn,
-    """SELECT
-         s.name AS pub_schema,
-         t.name AS pub_table,
-         kc.name AS pub_constraint,
-         c.name AS pub_column,
-         ic.key_ordinal AS pub_ordinal
-       FROM sys.key_constraints kc
-       JOIN sys.tables t ON kc.parent_object_id = t.object_id
-       JOIN sys.schemas s ON t.schema_id = s.schema_id
-       JOIN sys.index_columns ic ON kc.parent_object_id = ic.object_id AND kc.unique_index_id = ic.index_id
-       JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
-       FOR JSON PATH"""
-  )
-  fk_rows = await _query_json(
-    conn,
-    """SELECT
-         s.name AS pub_schema,
-         t.name AS pub_table,
-         fk.name AS pub_constraint,
-         c.name AS pub_column,
-         rs.name AS ref_schema,
-         rt.name AS ref_table,
-         rc.name AS ref_column,
-         fkc.constraint_column_id AS pub_ordinal
-       FROM sys.foreign_key_columns fkc
-       JOIN sys.foreign_keys fk ON fkc.constraint_object_id = fk.object_id
-       JOIN sys.tables t ON fk.parent_object_id = t.object_id
-       JOIN sys.schemas s ON t.schema_id = s.schema_id
-       JOIN sys.columns c ON fkc.parent_object_id = c.object_id AND fkc.parent_column_id = c.column_id
-       JOIN sys.tables rt ON fk.referenced_object_id = rt.object_id
-       JOIN sys.schemas rs ON rt.schema_id = rs.schema_id
-       JOIN sys.columns rc ON fkc.referenced_object_id = rc.object_id AND fkc.referenced_column_id = rc.column_id
-       FOR JSON PATH"""
-  )
-  count = 0
+async def _populate_constraints(conn, structure: EngineStructure, tables: dict[str, tuple[str, str]], column_guids: dict[str, str]) -> None:
+  kinds = await _enum_lookup(conn, 'constraint_kind')
+  owners, column_owners = await _declared_packages(conn, 'db_constraints'), await _declared_packages(conn, 'db_constraints_columns')
+  constraints = columns = 0
   await _park_ordinals(conn, 'db_constraints_columns')
-  for r in pk_uq_rows:
-    constraint_natural = '%s.%s.%s' % (r['pub_schema'], r['pub_table'], r['pub_constraint'])
-    column_natural = '%s.%s.%s' % (r['pub_schema'], r['pub_table'], r['pub_column'])
-    constraint_guid = constraint_guids.get(constraint_natural)
-    column_guid = column_guids.get(column_natural)
-    if not (constraint_guid and column_guid):
+  for t in structure.tables:
+    if t.name not in tables:
       continue
-    g = _guid('db_constraints_columns',
-              '%s.%s' % (constraint_natural, r['pub_column']))
-    await _merge(conn, 'db_constraints_columns', 'key_guid', {
-      'key_guid': g,
-      'ref_constraint_guid': constraint_guid,
-      'ref_column_guid': column_guid,
-      'ref_referenced_column_guid': None,
-      'ref_package_guid': KERNEL_GUID,
-      'pub_ordinal': r['pub_ordinal'],
-    })
-    count += 1
-  for r in fk_rows:
-    constraint_natural = '%s.%s.%s' % (r['pub_schema'], r['pub_table'], r['pub_constraint'])
-    column_natural = '%s.%s.%s' % (r['pub_schema'], r['pub_table'], r['pub_column'])
-    ref_column_natural = '%s.%s.%s' % (r['ref_schema'], r['ref_table'], r['ref_column'])
-    constraint_guid = constraint_guids.get(constraint_natural)
-    column_guid = column_guids.get(column_natural)
-    ref_column_guid = column_guids.get(ref_column_natural)
-    if not (constraint_guid and column_guid and ref_column_guid):
-      continue
-    g = _guid('db_constraints_columns',
-              '%s.%s' % (constraint_natural, r['pub_column']))
-    await _merge(conn, 'db_constraints_columns', 'key_guid', {
-      'key_guid': g,
-      'ref_constraint_guid': constraint_guid,
-      'ref_column_guid': column_guid,
-      'ref_referenced_column_guid': ref_column_guid,
-      'ref_package_guid': KERNEL_GUID,
-      'pub_ordinal': r['pub_ordinal'],
-    })
-    count += 1
+    table_guid, table_owner = tables[t.name]
+    for k in t.constraints:
+      natural = '%s.%s' % (t.name, k.name)
+      g = _guid('db_constraints', natural)
+      await _merge(conn, 'db_constraints', 'key_guid', {
+        'key_guid': g,
+        'ref_table_guid': table_guid,
+        'ref_kind_enum_guid': kinds[k.kind],
+        'ref_referenced_table_guid': tables[k.referenced_table][0] if k.referenced_table in tables else None,
+        'ref_package_guid': owners.get(g, table_owner),
+        'pub_name': k.name,
+        'pub_expression': k.expression,
+        'pub_is_clustered': int(k.is_clustered),
+        'pub_delete_disposition': k.delete_disposition,
+      })
+      constraints += 1
+      for c in k.columns:
+        key = _guid('db_constraints_columns', '%s.%s' % (natural, c.name))
+        await _merge(conn, 'db_constraints_columns', 'key_guid', {
+          'key_guid': key,
+          'ref_constraint_guid': g,
+          'ref_column_guid': column_guids['%s.%s' % (t.name, c.name)],
+          'ref_referenced_column_guid': column_guids['%s.%s' % (k.referenced_table, c.referenced)] if c.referenced else None,
+          'ref_package_guid': column_owners.get(key, owners.get(g, table_owner)),
+          'pub_ordinal': c.ordinal,
+        })
+        columns += 1
   await _check_parked_ordinals(conn, 'db_constraints_columns')
-  print('  constraint_columns: %d' % count)
-  return count
+  print('  constraints: %d' % constraints)
+  print('  constraint_columns: %d' % columns)
 
 
 async def populate(conn) -> None:
   print('Populating db_* and modules_*...')
-  base_to_name, name_to_guid = await _load_type_lookup(conn)
-  table_guids = await _populate_tables(conn)
-  column_guids = await _populate_columns(conn, table_guids, base_to_name, name_to_guid)
-  index_guids = await _populate_indexes(conn, table_guids)
-  await _populate_index_columns(conn, index_guids, column_guids)
-  constraint_guids = await _populate_constraints(conn, table_guids)
-  await _populate_constraint_columns(conn, constraint_guids, column_guids)
-  await _populate_procedures(conn)
+  name_to_guid = await _load_type_lookup(conn)
+  structure = await _engine_structure(conn)
+  tables = await _populate_tables(conn, structure)
+  column_guids = await _populate_columns(conn, structure, tables, name_to_guid)
+  await _populate_indexes(conn, structure, tables, column_guids)
+  await _populate_constraints(conn, structure, tables, column_guids)
+  await _populate_procedures(conn, structure)
   await _populate_modules(conn, name_to_guid)
   print('Populate complete.')
 
 
-async def _populate_procedures(conn) -> int:
+async def _populate_procedures(conn, structure: EngineStructure) -> int:
   # Stored procedures are a schema object kind of their own: the body is the
   # definition as the catalog holds it; the builder renders it (see
   # _build_procedure), as the builders do for every other kind. Same schema
-  # allowlist and tool-support skip as tables. Stamped CORE, not kernel:
-  # procedures are core package data (they travel in core.json.gz and are
-  # materialized on install), never bootstrap. populate is temporary and
-  # this branch goes with it.
-  rows = await _query_json(
-    conn,
-    """SELECT
-         s.name AS pub_schema,
-         p.name AS pub_name,
-         OBJECT_DEFINITION(p.object_id) AS pub_body_mssql,
-         CASE WHEN EXISTS (
-           SELECT 1 FROM sys.extended_properties ep
-           WHERE ep.class = 1 AND ep.major_id = p.object_id AND ep.minor_id = 0
-             AND ep.name = 'microsoft_database_tools_support'
-         ) THEN 1 ELSE 0 END AS sys_is_tool_support
-       FROM sys.procedures p
-       JOIN sys.schemas s ON p.schema_id = s.schema_id
-       ORDER BY s.name, p.name
-       FOR JSON PATH"""
-  )
+  # allowlist and tool-support skip as tables. A new one is stamped CORE, not
+  # kernel: procedures are core package data (they travel in core.json.gz and
+  # are materialized on install), never bootstrap.
+  owners = await _declared_packages(conn, 'db_procedures')
   n = 0
-  for r in rows:
-    natural = '%s.%s' % (r['pub_schema'], r['pub_name'])
-    if r['pub_schema'] not in (KERNEL_SCHEMA, MANIFEST_SCHEMA):
-      print('  skipped %s: schema is not %s or %s' % (natural, KERNEL_SCHEMA, MANIFEST_SCHEMA))
+  for p in sorted(structure.procedures, key=lambda p: p.name.split('.')):
+    schema, name = p.name.split('.')
+    if schema not in (KERNEL_SCHEMA, MANIFEST_SCHEMA):
+      print('  skipped %s: schema is not %s or %s' % (p.name, KERNEL_SCHEMA, MANIFEST_SCHEMA))
       continue
-    if r['sys_is_tool_support']:
-      print('  skipped %s: microsoft_database_tools_support' % natural)
+    if p.is_tool_support:
+      print('  skipped %s: microsoft_database_tools_support' % p.name)
       continue
+    g = _guid('db_procedures', p.name)
     await _merge(conn, 'db_procedures', 'key_guid', {
-      'key_guid': _guid('db_procedures', natural),
-      'ref_package_guid': CORE_GUID,
-      'pub_schema': r['pub_schema'],
-      'pub_name': r['pub_name'],
-      'pub_body_mssql': r['pub_body_mssql'],
+      'key_guid': g,
+      'ref_package_guid': owners.get(g, CORE_GUID),
+      'pub_schema': schema,
+      'pub_name': name,
+      'pub_body_mssql': p.body,
     })
     n += 1
   print('  procedures: %d' % n)
@@ -820,401 +598,21 @@ async def _populate_procedures(conn) -> int:
 # populate: modules
 # =============================================================================
 #
-# Reflects server/kernel and server/core by AST (no import) into the
-# modules_* cluster: every class that descends from BaseModule,
-# BaseProvider or BaseWorker, the abstract bases and the composed providers
-# (*Provider classes that stand alone) included, plus the kernel SERVICES:
-# the files at the server root and main.py (LifecycleManager, ModuleManager,
-# Lifespan, Helpers, Main), which
-# exist before and around the modules, are listed with role SERVICE and
-# never loaded as modules. Rules:
-#   - A function is recorded ONCE, on the class that declares it. A subclass
-#     method of the same name is an implementation of that contract, not a
-#     new row; its signature must match or populate fails loud.
-#   - Option B typing: a function takes ONE input model (its parameters as
-#     fields) and returns ONE output model (one field: value / items / item).
-#     `void` is the empty model. Models are shared by shape, one row per
-#     shape; an input is named by its field names, an output by its type.
-#   - An annotation the type graph cannot express (dict, Any, tuple, a type
-#     object, a live handle) is recorded as JSON_DOC with a DEFECT note on the
-#     function row. Those are the evolution backlog.
-#   - Edges: REQUIRES per get_module() call and per constructor parameter
-#     annotated with a reflected class; INHERITS per base class.
-#   - Ownership follows the folder: server/kernel -> kernel, server/core ->
-#     core. A shared model belongs to the first package that used it (kernel
-#     is walked first, so core never owns a model the kernel references).
-# Idempotent via MERGE on deterministic key_guid, like the schema passes.
-# Stale rows are not deleted, also like the schema passes.
+# Writes what Reflection (server/kernel/database_execution_module.py) derives
+# from the source: the rules are there, with the package check that answers
+# them over MCP. Every server/<package>/ folder whose package has a manifest
+# row is reflected, in install order. Anything Reflection refuses stops the
+# pass before a row is written. Idempotent via MERGE on deterministic key_guid,
+# like the schema passes. Stale rows are not deleted, also like the schema
+# passes.
 # =============================================================================
 
-_PY_TO_TYPE = {'str': 'STRING', 'int': 'INT32', 'bool': 'BOOL', 'float': 'FLOAT64', 'bytes': 'BINARY', 'UUID': 'UUID'}
-_UNTYPED_NAMES = {'dict', 'Any', 'tuple', 'IntEnum', 'T', 'type', 'BaseModule', 'BaseDatabaseTransactionProvider',
-                  'FastAPI', 'Request', 'Response', 'JSONResponse', 'Exception'}   # live handles of the process root and lifespan: DEFECT placeholders
-_COLLECTION_NAMES = {'list', 'set', 'Iterable'}
-_RECORD_MODELS = {'DBRequest': 'db_request'}   # + every Pydantic BaseModel class, registered at reflection
-_RECORD_MODEL_BASE = 'BaseModel'
-_ROOT_BASES = ('BaseModule', 'BaseProvider', 'BaseWorker')
-
-
-class _Slot:
-  """One typed slot: primitive or model, nullable, collection; the source
-  annotation text is kept when the slot is a DEFECT placeholder."""
-  def __init__(self, kind: str, target: str, nullable: bool = False, collection: bool = False, note: str | None = None):
-    self.kind, self.target, self.nullable, self.collection, self.note = kind, target, nullable, collection, note
-
-  def shape(self):
-    return (self.kind, self.target, self.nullable, self.collection)
-
-
-class _Field:
-  def __init__(self, name: str, slot: _Slot, default: str | None = None):
-    self.name, self.slot, self.default = name, slot, default
-
-  def shape(self):
-    return (self.name,) + self.slot.shape() + (self.default,)
-
-
-def _parse_annotation(node) -> _Slot | None:
-  """Annotation AST -> _Slot, or None for void."""
-  if node is None or (isinstance(node, ast.Constant) and node.value is None):
-    return None
-  if isinstance(node, ast.Constant) and isinstance(node.value, str):
-    return _parse_annotation(ast.Name(id=node.value))
-  if isinstance(node, ast.Name):
-    if node.id in _PY_TO_TYPE:
-      return _Slot('type', _PY_TO_TYPE[node.id])
-    if node.id in _RECORD_MODELS:
-      return _Slot('model', _RECORD_MODELS[node.id])
-    if node.id in _UNTYPED_NAMES:
-      return _Slot('type', 'JSON_DOC', note=node.id)
-    raise ValueError('unmapped annotation name %s' % node.id)
-  if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-    for other, none in ((node.left, node.right), (node.right, node.left)):
-      if isinstance(none, ast.Constant) and none.value is None:
-        slot = _parse_annotation(other)
-        slot.nullable = True
-        return slot
-    raise ValueError('union without None: %s' % ast.unparse(node))
-  if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == 'uuid' and node.attr == 'UUID':
-    return _Slot('type', 'UUID')   # uuid.UUID is the registry's UUID primitive
-  if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
-    if node.value.id in _COLLECTION_NAMES:
-      inner = _parse_annotation(node.slice)
-      if inner.collection:
-        raise ValueError('nested collection: %s' % ast.unparse(node))
-      inner.collection = True
-      return inner
-    if node.value.id in ('dict', 'Dict', 'type', 'Type'):
-      return _Slot('type', 'JSON_DOC', note=ast.unparse(node))
-  raise ValueError('unmapped annotation %s' % ast.unparse(node))
-
-
-def _default_literal(node) -> str | None:
-  if node is None or (isinstance(node, ast.Constant) and node.value is None):
-    return None
-  if isinstance(node, ast.Constant):
-    return str(node.value)
-  raise ValueError('non-constant default %s' % ast.unparse(node))
-
-
-class _ModuleGraph:
-  """The reflected rows before they are merged."""
-  def __init__(self):
-    self.classes: dict[str, dict] = {}     # name -> {owner, path, bases, abstract, node}
-    self.order: list[str] = []
-    self.models: dict[str, dict] = {}      # name -> {owner, fields, notes}
-    self.by_shape: dict[tuple, str] = {}
-    self.functions: list[dict] = []
-    self.edges: set[tuple[str, str, str]] = set()   # (module, dependency, kind)
-    self.violations: list[str] = []
-    self.add_model('void', KERNEL_GUID, [], 'The empty model: a function with no parameters takes it, a function that returns nothing returns it.')
-    self.add_model('db_request', KERNEL_GUID, [
-      _Field('op', _Slot('type', 'STRING')),
-      _Field('params', _Slot('type', 'JSON_DOC', note='dict')),
-      _Field('context', _Slot('model', 'security_context')),
-    ], 'DBRequest (dataclass): the named-operation request DatabaseOperationsModule dispatches, under a security context.')
-
-  def add_model(self, name: str, owner: str, fields: list, notes: str | None = None) -> str:
-    if name in self.models:
-      raise ValueError('module model name collision: %s' % name)
-    self.models[name] = {'owner': owner, 'fields': fields, 'notes': notes}
-    self.by_shape.setdefault(tuple(f.shape() for f in fields), name)
-    return name
-
-  def model_for(self, fields: list, suffix: str, owner: str) -> str:
-    shape = tuple(f.shape() for f in fields)
-    if shape in self.by_shape:
-      return self.by_shape[shape]
-    if suffix == 'input':
-      name = '_'.join(f.name for f in fields) + '_input'
-    else:
-      f = fields[0]
-      name = (f.slot.target.lower()
-              + ('_nullable' if f.slot.nullable else '') + ('_elements' if f.slot.collection else '') + '_output')
-    return self.add_model(name, owner, fields)
-
-  def ancestors(self, name: str) -> list[str]:
-    out, pending = [], list(self.classes[name]['bases'])
-    while pending:
-      b = pending.pop(0)
-      if b in self.classes and b not in out:
-        out.append(b)
-        pending.extend(self.classes[b]['bases'])
-    return out
-
-  def root(self, name: str) -> str | None:
-    if name in _ROOT_BASES:
-      return name
-    for a in self.ancestors(name):
-      if a in _ROOT_BASES:
-        return a
-    return None
-
-
-def _module_role(graph: _ModuleGraph, name: str) -> str | None:
-  """MEP slot: Operations / Maintenance / Interface -> MANAGER; Execution /
-  Management -> EXECUTOR; providers -> PROVIDER; workers -> WORKER; the
-  files at the server root and main.py -> SERVICE. The standalone modules
-  (configuration, enum, environment, logging) are managers. BaseModule
-  itself is the base of every slot and has none."""
-  if _is_service(graph, name):
-    return 'SERVICE'
-  root = graph.root(name)
-  if root == 'BaseProvider' or (root is None and name.endswith('Provider')):
-    return 'PROVIDER'
-  if root == 'BaseWorker':
-    return 'WORKER'
-  if name == 'BaseModule':
-    return None
-  if name.endswith('ExecutionModule') or name.endswith('ManagementModule'):
-    return 'EXECUTOR'
-  if _is_single_module_component(graph, name):
-    return 'PRIMITIVE'   # a single-module component: its own interface, no executor (Aaron 2026-11-03)
-  return 'MANAGER'
-
-
-def _is_single_module_component(graph: _ModuleGraph, name: str) -> bool:
-  component = _component_of(graph, name)
-  return sum(1 for n in graph.order if _component_of(graph, n) == component) == 1
-
-
-# Component derivation (Aaron 2026-11-03: "there is no specific terminology mapping for a module name, but since this is
-# the only current implementation the rule is sufficient"). Components are hand-authored rows in components;
-# this rule only names which row a module belongs to, and populate refuses a module whose component has no row.
-#   server root, main.py, the root bases in server/kernel/__init__.py  -> Server (the tier beside the packages)
-#   <x>_(maintenance|management)_module.py                              -> <X>Maintenance  (the privileged composition)
-#   <x>_<role>_module.py with a sibling <x>_execution_module.py        -> <X>
-#   any other *_module.py (no executor)                                -> its own stem   (a single-module component)
-#   <x>_execution_providers/*                                          -> <X>, or <X>Maintenance when the class name carries Management
-def _component_of(graph: _ModuleGraph, name: str) -> str:
-  path = graph.classes[name]['path']
-  if path == 'main.py' or path.count('/') == 1 or path.endswith('/__init__.py') and path.count('/') == 2:
-    return 'Server'
-  parts = path.split('/')
-  if len(parts) == 3 and parts[2].endswith('_module.py'):
-    stem = parts[2][:-len('_module.py')]
-    tokens = stem.split('_')
-    if tokens[-1] in ('maintenance', 'management'):
-      return snake_to_pascal('_'.join(tokens[:-1])) + 'Maintenance'
-    first = '_'.join(tokens[:-1]) if len(tokens) > 1 and tokens[-1] in ('operations', 'execution', 'interface') else stem
-    sibling = '%s/%s/%s_execution_module.py' % (parts[0], parts[1], first)
-    if any(c['path'] == sibling for c in graph.classes.values()):
-      return snake_to_pascal(first)
-    return snake_to_pascal(stem)
-  if len(parts) >= 4 and parts[2].endswith('_execution_providers'):
-    x = snake_to_pascal(parts[2][:-len('_execution_providers')])
-    return x + 'Maintenance' if 'Management' in name else x
-  raise ValueError('%s: no component rule for %s' % (name, path))
-
-
-def _classify_edges(graph: _ModuleGraph) -> list[str]:
-  """Re-kind the reflected REQUIRES edges: an edge from a module of the privileged composition <X>Maintenance to a row of
-  the SAME role in <X> is EXTENDS (Aaron 2026-11-03: each composed module depends on its concrete pair). Returns the
-  edges that violate the matrix: a cross-component REQUIRES whose target is not a Manager (one way in)."""
-  violations = []
-  for (m, d, kind) in sorted(graph.edges):
-    if kind != 'REQUIRES':
-      continue
-    cm, cd = _component_of(graph, m), _component_of(graph, d)
-    rm, rd = _module_role(graph, m), _module_role(graph, d)
-    if cm == cd + 'Maintenance' and rm == rd:
-      # the privileged composition: a module of <X>Maintenance over its concrete pair of the same role in <X>
-      graph.edges.discard((m, d, kind)); graph.edges.add((m, d, 'EXTENDS'))
-    elif cm != cd and rd not in ('MANAGER', 'PRIMITIVE'):
-      violations.append('%s (%s, %s) -> %s (%s, %s)' % (m, cm, rm, d, cd, rd))
-  return violations
-
-
-def _component_edges(graph: _ModuleGraph) -> set[tuple[str, str, str]]:
-  """The component-level dependencies DERIVED from the module edges: (component, dependency, kind), REQUIRES or EXTENDS,
-  INHERITS excluded (a base class is a contract, not a dependency). The rows in components_dependencies are
-  hand-authored; populate reports any difference (the risk edge Aaron accepted 2026-11-03)."""
-  out = set()
-  for (m, d, kind) in graph.edges:
-    if kind == 'INHERITS':
-      continue
-    cm, cd = _component_of(graph, m), _component_of(graph, d)
-    if cm != cd:
-      out.add((cm, cd, kind))
-  return out
-
-
-def _is_service(graph: _ModuleGraph, name: str) -> bool:
-  """A kernel service: a module at the server root (server/*.py) or the
-  process entry main.py; a file with no class is listed under the identity
-  its filename gives it (Aaron 2026-11-03: the C vs C++ distinction)."""
-  path = graph.classes[name]['path']
-  return path == 'main.py' or (path.startswith('server/') and path.count('/') == 1)
-
-
-def _is_root_file(root: str, path: str) -> bool:
-  rel = os.path.relpath(path, root).replace(os.sep, '/')
-  return rel == 'main.py' or (rel.startswith('server/') and rel.count('/') == 1)
-
-
-def _collect_classes(graph: _ModuleGraph, root: str, pkg: str, owner: str) -> None:
-  folder = os.path.join(root, 'server', pkg)
-  files = [os.path.join(folder, '__init__.py')]
-  if pkg == 'kernel':
-    # The kernel services live beside the packages, at the server root, and
-    # the process entry main.py beside server/. Every file counts, class or not.
-    server = os.path.join(root, 'server')
-    files += [os.path.join(root, 'main.py')]
-    files += [os.path.join(server, f) for f in sorted(os.listdir(server)) if f.endswith('.py') and f != '__init__.py']
-  files += [os.path.join(folder, f) for f in sorted(os.listdir(folder)) if f.endswith('_module.py')]
-  for sub in sorted(os.listdir(folder)):
-    subdir = os.path.join(folder, sub)
-    if os.path.isdir(subdir) and sub.endswith('_providers'):
-      files.append(os.path.join(subdir, '__init__.py'))
-      # every file in a providers folder counts (a registry beside the channels is a module too), class or not
-      files += [os.path.join(subdir, f) for f in sorted(os.listdir(subdir)) if f.endswith('.py') and f != '__init__.py']
-  for path in files:
-    with open(path, encoding='utf-8') as fh:
-      tree = ast.parse(fh.read())
-    class_defs = [n for n in tree.body if isinstance(n, ast.ClassDef)]
-    if not class_defs and _is_root_file(root, path):
-      # A module file with no class takes its class identity from the filename;
-      # its module-level functions are its callable surface.
-      stem = os.path.splitext(os.path.basename(path))[0]
-      body = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-      class_defs = [ast.ClassDef(name=snake_to_pascal(stem), bases=[], keywords=[], body=body, decorator_list=[])]
-    for cls in class_defs:
-      bases = [b.id for b in cls.bases if isinstance(b, ast.Name)]
-      abstract = 'ABC' in bases or any(
-        isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(isinstance(d, ast.Name) and d.id == 'abstractmethod' for d in fn.decorator_list)
-        for fn in cls.body)
-      graph.classes[cls.name] = {'owner': owner, 'path': os.path.relpath(path, root).replace(os.sep, '/'),
-                                 'bases': bases, 'abstract': abstract, 'node': cls}
-      graph.order.append(cls.name)
-
-
-def _signature(graph: _ModuleGraph, cls_name: str, fn, owner: str) -> tuple[str, str, str | None]:
-  """(input model, output model, defect note) of one function."""
-  notes, fields = [], []
-  args = fn.args
-  positional = args.posonlyargs + args.args
-  defaults = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
-  for a, d in list(zip(positional, defaults)) + list(zip(args.kwonlyargs, args.kw_defaults)):
-    if a.arg == 'self':
-      continue
-    if a.annotation is None:
-      raise ValueError('%s.%s: parameter %s has no annotation' % (cls_name, fn.name, a.arg))
-    slot = _parse_annotation(a.annotation)
-    if slot.note:
-      notes.append('param %s: %s' % (a.arg, ast.unparse(a.annotation)))
-    fields.append(_Field(a.arg, slot, _default_literal(d)))
-  if args.vararg is not None:
-    raise ValueError('%s.%s: *args is not representable' % (cls_name, fn.name))
-  if args.kwarg is not None:
-    slot = _parse_annotation(args.kwarg.annotation)
-    notes.append('param **%s: %s' % (args.kwarg.arg, ast.unparse(args.kwarg.annotation)))
-    fields.append(_Field(args.kwarg.arg, slot))
-  input_model = 'void' if not fields else graph.model_for(fields, 'input', owner)
-  ret = _parse_annotation(fn.returns)
-  if ret is None:
-    output_model = 'void'
-  else:
-    if ret.note:
-      notes.append('return: %s' % ast.unparse(fn.returns))
-    field_name = 'elements' if ret.collection else 'element'
-    output_model = graph.model_for([_Field(field_name, ret)], 'output', owner)
-  return input_model, output_model, ('DEFECT untyped: ' + '; '.join(notes)) if notes else None
-
-
-def _register_record_models(graph: _ModuleGraph) -> None:
-  """A Pydantic model class in a module file is a record model: a row in
-  modules_models with one field per annotated attribute, named
-  pascal_to_snake(class). Names register first so a model may reference a
-  model defined later; the classes leave the module family afterwards."""
-  records = [n for n in graph.order if _RECORD_MODEL_BASE in graph.classes[n]['bases']]
-  for name in records:
-    _RECORD_MODELS[name] = pascal_to_snake(name)
-  for name in records:
-    info = graph.classes[name]
-    fields = []
-    for node in info['node'].body:
-      if not isinstance(node, ast.AnnAssign) or not isinstance(node.target, ast.Name):
-        continue
-      slot = _parse_annotation(node.annotation)
-      if slot is None:
-        raise ValueError('%s.%s: a model field cannot be None-typed' % (name, node.target.id))
-      fields.append(_Field(node.target.id, slot, _default_literal(node.value)))
-    graph.add_model(_RECORD_MODELS[name], info['owner'], fields,
-                    '%s (pydantic): %s' % (name, info['path']))
-    del graph.classes[name]
-    graph.order.remove(name)
-
-
-def _reflect_modules(root: str) -> _ModuleGraph:
-  graph = _ModuleGraph()
-  _collect_classes(graph, root, 'kernel', KERNEL_GUID)
-  _collect_classes(graph, root, 'core', CORE_GUID)
-  _register_record_models(graph)
-  unreflected = sorted({f.slot.target for m in graph.models.values() for f in m['fields'] if f.slot.kind == 'model'} - set(graph.models))
-  if unreflected:
-    raise ValueError('model field(s) reference model(s) the tree does not define: %s' % ', '.join(unreflected))
-  # keep only the module family: the three roots and everything under them,
-  # plus the kernel services
-  for name in list(graph.order):
-    if graph.root(name) is None and not name.endswith('Provider') and not _is_service(graph, name):   # composed providers stand alone
-      del graph.classes[name]
-      graph.order.remove(name)
-  declared: dict[str, dict[str, tuple]] = {}   # class -> {function: (input, output)}
-  for name in graph.order:
-    info = graph.classes[name]
-    cls, owner = info['node'], info['owner']
-    inherited: dict[str, tuple] = {}
-    for a in reversed(graph.ancestors(name)):
-      inherited.update(declared.get(a, {}))
-    declared[name] = {}
-    for fn in cls.body:
-      if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or fn.name.startswith('_'):
-        continue
-      input_model, output_model, note = _signature(graph, name, fn, owner)
-      if fn.name in inherited:
-        if inherited[fn.name] != (input_model, output_model):
-          raise ValueError('%s.%s overrides %s with a different signature' % (name, fn.name, inherited[fn.name]))
-        continue   # an implementation of the inherited contract, not a new row
-      declared[name][fn.name] = (input_model, output_model)
-      graph.functions.append({'module': name, 'name': fn.name, 'is_async': isinstance(fn, ast.AsyncFunctionDef),
-                              'input': input_model, 'output': output_model, 'owner': owner, 'notes': note})
-    for node in ast.walk(cls):
-      if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'get_module'
-          and node.args and isinstance(node.args[0], ast.Name)):
-        graph.edges.add((name, node.args[0].id, 'REQUIRES'))
-    for fn in cls.body:
-      if isinstance(fn, ast.FunctionDef) and fn.name == '__init__':
-        for a in fn.args.args:
-          if isinstance(a.annotation, ast.Name) and a.annotation.id in graph.classes:
-            graph.edges.add((name, a.annotation.id, 'REQUIRES'))
-    for b in info['bases']:
-      if b in graph.classes:
-        graph.edges.add((name, b, 'INHERITS'))
-  for (m, d, _) in graph.edges:
-    if d not in graph.classes:
-      raise ValueError('%s depends on %s, which is not a reflected module' % (m, d))
-  graph.violations = _classify_edges(graph)
-  return graph
+async def _reflect_modules(conn) -> Reflection:
+  root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+  packages = await _query_json(conn, 'SELECT [key_guid], [pub_name] FROM %s FOR JSON PATH' % _mt())
+  needs = await _query_json(conn, 'SELECT [ref_package_guid], [ref_dependency_guid] FROM %s FOR JSON PATH' % _qt(MANIFEST_SCHEMA, 'service_packages_dependencies'))
+  empty = {name: [] for name in GraphRows.model_fields}
+  return Reflection(read_sources(root), package_order(GraphRows(**{**empty, 'packages': packages, 'package_dependencies': needs})))
 
 
 async def _enum_lookup(conn, enum_type: str) -> dict[str, str]:
@@ -1231,8 +629,9 @@ async def _enum_lookup(conn, enum_type: str) -> dict[str, str]:
 
 
 async def _populate_modules(conn, name_to_guid: dict[str, str]) -> None:
-  root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-  graph = _reflect_modules(root)
+  graph = await _reflect_modules(conn)
+  if graph.faults:
+    raise RuntimeError('the source does not reflect:\n%s' % '\n'.join('    %s: %s' % (f.place, f.text) for f in graph.faults))
   roles = await _enum_lookup(conn, 'module_role')
   kinds = await _enum_lookup(conn, 'module_dependency_kind')
   module_guids = {n: _guid('modules', n) for n in graph.order}
@@ -1240,15 +639,15 @@ async def _populate_modules(conn, name_to_guid: dict[str, str]) -> None:
   # Components are hand-authored rows; a module whose component has no row is refused (whitelist).
   component_rows = await _query_json(conn, 'SELECT [key_guid], [pub_name] FROM %s FOR JSON PATH' % _kt('components'))
   component_guids = {r['pub_name']: r['key_guid'].upper() for r in component_rows}
-  missing = sorted({_component_of(graph, n) for n in graph.order} - set(component_guids))
+  missing = sorted({graph.component(n) or graph.classes[n]['path'] for n in graph.order} - set(component_guids))
   if missing:
     raise RuntimeError('components: no row for component(s) %s; the migration must declare them' % ', '.join(missing))
   for name in graph.order:
     info = graph.classes[name]
-    role = _module_role(graph, name)
+    role = graph.role(name)
     await _merge(conn, 'modules', 'key_guid', {
       'key_guid': module_guids[name],
-      'ref_component_guid': component_guids[_component_of(graph, name)],
+      'ref_component_guid': component_guids[graph.component(name)],
       'ref_role_enum_guid': roles[role] if role else None,
       'ref_package_guid': info['owner'],
       'pub_name': name,
@@ -1305,6 +704,27 @@ async def _populate_modules(conn, name_to_guid: dict[str, str]) -> None:
       'ref_package_guid': graph.classes[m]['owner'],
     })
   print('  module dependencies: %d' % len(graph.edges))
+  # A row belongs to whichever of the two installs later, so neither package
+  # refers to one that is not there yet.
+  order = list(graph.packages.values())
+  operations = await _query_json(conn, 'SELECT [key_guid], [ref_package_guid], [pub_op] FROM %s FOR JSON PATH' % _kt('db_operations'))
+  by_name = {o['pub_op']: o for o in operations}
+  unknown = sorted('%s calls %s' % edge for edge in graph.operations if edge[1] not in by_name)
+  if unknown:
+    raise RuntimeError('db_operations: no row for an operation the source names: %s' % ', '.join(unknown))
+  for (m, op) in sorted(graph.operations):
+    await _merge(conn, 'modules_db_operations', 'key_guid', {
+      'key_guid': _guid('modules_db_operations', '%s.%s' % (m, op)),
+      'ref_module_guid': module_guids[m],
+      'ref_operation_guid': by_name[op]['key_guid'].upper(),
+      'ref_package_guid': max(graph.classes[m]['owner'], by_name[op]['ref_package_guid'].upper(), key=order.index),
+    })
+  print('  module operations: %d' % len(graph.operations))
+  called = await _query_json(conn,
+    'SELECT m.[pub_name] AS [module], o.[pub_op] AS [operation] FROM %s mdo JOIN %s m ON mdo.[ref_module_guid] = m.[key_guid] '
+    'JOIN %s o ON mdo.[ref_operation_guid] = o.[key_guid] FOR JSON PATH' % (_kt('modules_db_operations'), _kt('modules'), _kt('db_operations')))
+  for m, op in sorted({(r['module'], r['operation']) for r in called} - graph.operations):
+    print('  DRIFT %s is declared to call %s and does not' % (m, op))
   for v in graph.violations:
     print('  DEFECT matrix: %s reaches a non-Manager of another component' % v)
   # The risk edge (Aaron 2026-11-03): component-level dependency rows are hand-authored and restate the module edges;
@@ -1315,7 +735,7 @@ async def _populate_modules(conn, name_to_guid: dict[str, str]) -> None:
     'JOIN %s k ON cd.[ref_kind_enum_guid] = k.[key_guid] FOR JSON PATH'
     % (_kt('components_dependencies'), _kt('components'), _kt('components'), _kt('primitives_enums')))
   declared = {(r['component'], r['dependency'], r['kind']) for r in declared_rows}
-  derived = _component_edges(graph)
+  derived = graph.component_edges()
   for e in sorted(derived - declared):
     print('  DRIFT component edge derived from the modules but not declared: %s %s %s' % e)
   for e in sorted(declared - derived):

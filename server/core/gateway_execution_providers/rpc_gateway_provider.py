@@ -120,7 +120,7 @@ class RpcGatewayProvider(BaseGatewayProvider):
       params=io_request.params,
       correlation_key=io_request.correlation_key,
     ))
-    return IoResponse(ok=response.ok, model=response.model, result=response.result, error=response.error)
+    return IoResponse(ok=response.ok, model=response.model, result=response.result, error=response.error, detail=response.detail)
 
   async def post_rpc(self, http_request: Request) -> JSONResponse:
     correlation_key = str(uuid.uuid4()).upper()
@@ -155,4 +155,7 @@ class RpcGatewayProvider(BaseGatewayProvider):
         return JSONResponse(status_code=500, content={"error": FAILED})
       return JSONResponse(status_code=200, content=content)
     reason = response.error if isinstance(response.error, str) and response.error else FAILED
-    return JSONResponse(status_code=STATUS.get(reason, 500), content={"error": reason})
+    content = {"error": reason}
+    if response.detail:
+      content["detail"] = response.detail
+    return JSONResponse(status_code=STATUS.get(reason, 500), content=content)
