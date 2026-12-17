@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # Database schema version this kernel is built for. Setup mode compares it
 # with the database_version configuration row; the installer and migration
 # scripts are generated from it.
-DATABASE_VERSION = "0.2.9"
+DATABASE_VERSION = "0.2.10"
 
 # The code a host ends its process with when its registry row says
 # RELOADING, for the host runtime to restart it on: neither 0 (setup mode's
@@ -285,6 +285,22 @@ class ServiceUnavailable(Exception):
     super().__init__("%s %s" % (reason, subject))
     self.reason = reason
     self.subject = subject
+
+
+# ----------------------------------------------------------------------------
+# InputRefused: a function cannot work with the input it was given, and the
+# caller can put that right (a name of the wrong form, a text too long). It is
+# no refusal of the caller: nothing is recorded. RPC answers INVALID_INPUT with
+# the detail.
+# ----------------------------------------------------------------------------
+#   detail   the field and what is wrong with it, for the caller to read: a
+#            limit may be named, the value given never is
+# ----------------------------------------------------------------------------
+
+class InputRefused(Exception):
+  def __init__(self, detail: str):
+    super().__init__(detail)
+    self.detail = detail
 
 
 # ----------------------------------------------------------------------------

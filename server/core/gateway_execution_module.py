@@ -112,7 +112,8 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #   EnvironmentVariablesModule (DISCORD_SECRET = the bot token; never logged,
 #   never a row. NS_HASH and the hostname = the kernel context and the
 #   anonymous account key. OAUTH_ISSUER = the address MCP clients connect to)
-#   KernelConfigurationModule (the discord_* configuration rows)
+#   KernelConfigurationModule (the discord_* configuration rows and
+#   gateway_body_max_bytes, the most any inbound request may carry)
 #   KernelSecurityOperationsModule (mints the session and the bearer
 #   contexts, writes the gateway's denials)
 #   AuthOperationsModule (resolve_bearer, resolve_access_token: the account a
@@ -144,6 +145,7 @@ COMMAND_PREFIX_KEY = "discord_command_prefix"
 SEND_INTERVAL_KEY = "discord_send_interval_seconds"
 RATE_LIMIT_DELAY_KEY = "discord_rate_limit_delay_seconds"
 MAX_LENGTH_KEY = "discord_message_max_length"
+BODY_LIMIT_KEY = "gateway_body_max_bytes"
 # The workflow definition that keeps the Discord guild registry in line with the client.
 GUILD_SYNC = "discord_guild_sync"
 # The one route_kind member the gateway binds.
@@ -194,6 +196,7 @@ class GatewayExecutionModule(BaseModule):
     if not token:
       raise RuntimeError("%s is not set: the Discord gateway has no bot token" % SECRET)
     self._system_channel_id = int(configuration.get(SYSTEM_CHANNEL_KEY))
+    body_limit = int(configuration.get(BODY_LIMIT_KEY))
     providers = discover_classes(f"{__package__}.gateway_execution_providers", "_provider")
     workers = discover_classes(f"{__package__}.gateway_execution_providers", "_worker")
     for stem, provider in providers.items():
@@ -213,15 +216,16 @@ class GatewayExecutionModule(BaseModule):
         self._providers[channel].on_guild_join = self._declare_guild_sync
         self._providers[channel].on_guild_remove = self._declare_guild_sync
       elif channel == RPC:
-        self._providers[channel] = provider(self._rpc.dispatch, self._session_context, self._resolve_credential, self._refuse)
+        self._providers[channel] = provider(self._rpc.dispatch, self._session_context, self._resolve_credential, self._refuse, body_limit)
       elif channel == OAUTH:
-        self._providers[channel] = provider(self.dispatch, self._address)
+        self._providers[channel] = provider(self.dispatch, self._address, body_limit)
       elif channel == MCP:
         self._providers[channel] = provider(
           self._rpc.dispatch,
           self._session_context,
           self._resolve_access_token,
           self._refuse,
+          body_limit,
           env.get("OAUTH_ISSUER"),
           self._address,
         )
@@ -333,10 +337,11 @@ class GatewayExecutionModule(BaseModule):
   def _address(self, name: str) -> RouteRow:
     return self._addresses[name]
 
-  async def _refuse(self, layer: str, reason: str, subject: str) -> None:
-    # The gateway's denial row: under the session, or under the kernel context
-    # when no session exists. deny() logs its own write failure; nothing raises.
-    context = self._session if self._session is not None else self._kernel
+  async def _refuse(self, layer: str, reason: str, subject: str, context: SecurityContext | None = None) -> None:
+    # The gateway's denial row: under the caller's context when the provider
+    # has one, else the session, else the kernel context when no session
+    # exists. deny() logs its own write failure; nothing raises.
+    context = context or self._session or self._kernel
     try:
       if context is None:
         raise RuntimeError("no context to record the denial under")

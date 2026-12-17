@@ -11,8 +11,8 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 
 from server.kernel import DATABASE_VERSION, SecurityContext
-from . import IoRequest, RouteRow
-from .rpc_gateway_provider import BEARER, FAILED, RPC_MODEL, STATUS, RpcGatewayProvider
+from . import IoRequest, RouteRow, read_body
+from .rpc_gateway_provider import BEARER, FAILED, RPC_MODEL, STATUS, TOO_LARGE, RpcGatewayProvider
 from ..rpc_execution_module import RpcRequest, RpcResponse
 
 logger = logging.getLogger(__name__.split('.')[-1])
@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #     which is how a client finds where to sign in. What passes is handed to
 #     the MCP library, unwrapped: its protocol, on our address.
 #   A tool call is one more dispatch, of that tool's URN. A name that was not
-#   offered never reaches RPC.
+#   offered never reaches RPC: its refusal is recorded here, for the account.
 #
 # Stateless, answered as JSON: no session outlives a request, and no answer
 # is written to the log the way the library's streams are. McpGatewayWorker
@@ -39,18 +39,26 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # ----------------------------------------------------------------------------
 
 MCP_CHANNEL = "mcp"
+AUTHORIZATION = "AUTHORIZATION"
 SERVER_NAME = "TheOracleMCP"
 PROTECTED_RESOURCE = "oauth_protected_resource"
 
 
 class McpResponse(Response):
-  # The route's answer is the library's to write on the open connection.
-  def __init__(self, sessions: StreamableHTTPSessionManager):
+  # The route's answer is the library's to write on the open connection. The
+  # body was read here, under the limit, so it is handed over as one message.
+  def __init__(self, sessions: StreamableHTTPSessionManager, body: bytes):
     self._sessions = sessions
+    self._body: bytes | None = body
     self.background = None
 
   async def __call__(self, scope, receive, send) -> None:
-    await self._sessions.handle_request(scope, receive, send)
+    async def replay():
+      if self._body is None:
+        return await receive()
+      body, self._body = self._body, None
+      return {"type": "http.request", "body": body, "more_body": False}
+    await self._sessions.handle_request(scope, replay, send)
 
 
 class McpGatewayProvider(RpcGatewayProvider):
@@ -59,11 +67,12 @@ class McpGatewayProvider(RpcGatewayProvider):
     dispatch: Callable[[SecurityContext, RpcRequest], Awaitable[RpcResponse]],
     session: Callable[[], SecurityContext | None],
     resolve: Callable[[str], Awaitable[SecurityContext]],
-    refuse: Callable[[str, str, str], Awaitable[None]],
+    refuse: Callable[..., Awaitable[None]],
+    body_limit: int,
     issuer: str,
     address: Callable[[str], RouteRow],
   ):
-    super().__init__(dispatch, session, resolve, refuse)
+    super().__init__(dispatch, session, resolve, refuse, body_limit)
     self._issuer = issuer
     self._address = address
     self._server = Server(SERVER_NAME, version=DATABASE_VERSION)
@@ -92,7 +101,11 @@ class McpGatewayProvider(RpcGatewayProvider):
       if response.ok:
         http_request.state.tools = json.loads(response.result)["elements"]
         http_request.state.credential = credential
-        return McpResponse(self.sessions)
+        body = await read_body(http_request, self._body_limit)
+        if body is None:
+          logger.warning("POST /mcp refused (%s): %s", correlation_key, TOO_LARGE)
+          return JSONResponse(status_code=413, content={"error": TOO_LARGE})
+        return McpResponse(self.sessions, body)
     except Exception as e:
       logger.error("POST /mcp failed (%s): %s", correlation_key, type(e).__name__)
       return JSONResponse(status_code=500, content={"error": FAILED})
@@ -152,6 +165,11 @@ class McpGatewayProvider(RpcGatewayProvider):
     tool = next((tool for tool in state.tools if tool["name"] == name), None)
     if tool is None:
       logger.warning("MCP tool %r is not offered to the caller", name[:128])
+      try:
+        account = await self._resolve(state.credential)
+      except Exception:
+        account = None   # ended since the gate passed: recorded under the session
+      await self._refuse(AUTHORIZATION, "UNKNOWN_TERM", name, account)
       return self._result("UNKNOWN_TERM", True)
     response = await self.handle(self._request(tool["urn"], self._filled(tool["fields"], arguments), str(uuid.uuid4()).upper(), state.credential))
     if not response.ok:
