@@ -1,6 +1,7 @@
 import logging
 from abc import abstractmethod
 
+from fastapi import Request
 from pydantic import BaseModel
 
 from server.kernel import BaseProvider, BaseWorker
@@ -32,6 +33,17 @@ class IoResponse(BaseModel):
   result: str | None = None
   error: str | None = None
   detail: str | None = None
+
+
+# Read before anyone is identified, so it stops at the limit and holds no more
+# than that. None is a body over it.
+async def read_body(http_request: Request, limit: int) -> bytes | None:
+  body = bytearray()
+  async for chunk in http_request.stream():
+    body += chunk
+    if len(body) > limit:
+      return None
+  return bytes(body)
 
 
 class DiscordGuild(BaseModel):

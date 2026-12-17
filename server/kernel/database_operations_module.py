@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from typing import Any
 from fastapi import FastAPI
 
-from . import AccessDenied, BaseModule, SecurityContext, kernel_context
-from .database_execution_module import DatabaseExecutionModule, GraphFinding, GraphNode, GraphRows, GraphStructure, PackageFile, PackageReport, PackageRow
+from . import AccessDenied, BaseModule, InputRefused, SecurityContext, kernel_context
+from .database_execution_module import DatabaseExecutionModule, GraphNode, GraphRows, GraphStructure, PackageFile, PackageReport, PackageRow
 from .database_execution_providers import EngineQueries
 from .environment_variables_module import EnvironmentVariablesModule
 from server.helpers import deterministic_guid
@@ -275,13 +275,10 @@ class DatabaseOperationsModule(BaseModule):
     settings = {row["pub_key"]: row.get("pub_value") for row in await self.query(DBRequest("db:service:system:configuration_read_all:1", {}, context)) or []}
     limit = int(settings["package_check_max_characters"])
     size = sum(len(f.source) for f in given) + sum(len(json.dumps(r.data)) for r in declared)
-    refused = []
     if not re.fullmatch(r"[a-z][a-z0-9_]*", package):
-      refused.append(GraphFinding(rule="name", place=package[:64], text="a package name is lower case letters, digits and underscores: it is a folder of server/"))
+      raise InputRefused("package is not a name of lower case letters, digits and underscores: it is a folder of server/")
     if size > limit:
-      refused.append(GraphFinding(rule="size", place=package[:64], text="%d characters submitted, the limit is %d (package_check_max_characters): send only what is new or changed" % (size, limit)))
-    if refused:
-      return PackageReport(package=package[:64], is_compliant=False, findings=refused, unchecked=[], components=[], existing=[])
+      raise InputRefused("files and rows hold %d characters, the limit is %d: send only what is new or changed" % (size, limit))
     return await self._db.check(await self._graph(context), package, given, declared)
 
   async def _graph(self, context: SecurityContext) -> GraphRows:

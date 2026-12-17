@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-from server.kernel import AccessDenied, BaseModule, SecurityContext, ServiceUnavailable, kernel_context
+from server.kernel import AccessDenied, BaseModule, InputRefused, SecurityContext, ServiceUnavailable, kernel_context
 from server.kernel.database_operations_module import DatabaseOperationsModule, DBRequest
 from server.kernel.environment_variables_module import EnvironmentVariablesModule
 from server.kernel.kernel_security_operations_module import KernelSecurityOperationsModule
@@ -32,8 +32,9 @@ class RpcResponse(BaseModel):
   model: str
   result: str | None = None
   error: str | None = None
-  # What is wrong with the parameters, for MALFORMED_OP past both gates: the
-  # field and the fault, never a value.
+  # What is wrong with the parameters, past both gates: the field and the
+  # fault, never a value. With MALFORMED_OP it is this module's, with
+  # INVALID_INPUT the function's own.
   detail: str | None = None
 
 
@@ -114,8 +115,9 @@ class RpcFunction:
 # by the function itself was recorded by the layer that raised it; its reason
 # is answered as is. A ServiceUnavailable raised by the function (something
 # outside the application did not answer) is no refusal: its reason is
-# answered and nothing is recorded. Any other failure of the function
-# answers FAILED.
+# answered and nothing is recorded. An InputRefused is the function's word on
+# its input: INVALID_INPUT with its detail, and nothing is recorded. Any other
+# failure of the function answers FAILED.
 #
 # The target is resolved at call time, never awaited at startup: Rpc does not
 # wait on the modules it dispatches to (Gateway, Workflow wait on Rpc).
@@ -138,6 +140,7 @@ CONTEXT_FIELD = "context"
 LAYER = "AUTHORIZATION"
 VOID = "void"
 FAILED = "FAILED"
+INVALID_INPUT = "INVALID_INPUT"
 # The module roles a URN may dispatch to: the public surfaces of a component.
 DISPATCHABLE_ROLES = ("MANAGER", "PRIMITIVE")
 # A primitive type's pub_json_type to what json.loads makes of it, and a
@@ -340,6 +343,9 @@ class RpcExecutionModule(BaseModule):
       # Not a refusal: nothing is recorded.
       logger.warning("RPC %r unavailable (%s): %s %s", subject, correlation, e.reason, e.subject)
       return RpcResponse(ok=False, model=VOID, result=None, error=e.reason)
+    except InputRefused as e:
+      logger.warning("RPC %r refused its input (%s): %s", subject, correlation, e.detail)
+      return RpcResponse(ok=False, model=VOID, result=None, error=INVALID_INPUT, detail=e.detail)
     except Exception as e:
       logger.error("RPC %r failed (%s): %s", subject, correlation, type(e).__name__)
       return RpcResponse(ok=False, model=VOID, result=None, error=FAILED)

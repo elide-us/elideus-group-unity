@@ -97,7 +97,7 @@ class GraphPackage(BaseModel):
   depends_on: list[str]
 
 
-# implemented_by names the concrete modules of an abstract one: for a provider
+# implemented_by names the modules that inherit from this one: for a provider
 # contract, its engines and services.
 class GraphModule(BaseModel):
   name: str
@@ -591,9 +591,8 @@ RULES = (
   ("operation", "Every database operation a module names is a row, with its query text."),
   ("sql", "No SQL text in a Python module: the text is the operation's row, one column per engine."),
   ("reference", "Every ref_ column is NOT NULL and has a foreign key, and every key a row refers to exists in the graph, in a package this one depends on, or earlier in the same list."),
-  ("urn", "A urn function is bound to a public function of a MANAGER or PRIMITIVE that takes context first."),
+  ("urn", "A urn function is bound to a public function of a MANAGER or PRIMITIVE that takes context first. A domain has a role and a subdomain an entitlement, or nothing in it can be called."),
   ("syntax", "A file parses, and a row is of a table of the graph."),
-  ("size", "What is submitted for a check stays under package_check_max_characters. Send only what is new or changed."),
 )
 OPEN_ROLES = ("MANAGER", "PRIMITIVE")
 CONTEXT_FIELD = "context"
@@ -650,6 +649,10 @@ class Graph:
     self.table_columns = _grouped(rows.columns, "ref_table_guid")
     self.by_module = _grouped(rows.functions, "ref_module_guid")
     self.called = _grouped(rows.module_operations, "ref_module_guid")
+    self.implementers: dict[str, list[str]] = {}
+    for d in rows.module_dependencies:
+      if d["pub_kind"] == "INHERITS":
+        self.implementers.setdefault(d["pub_dependency"], []).append(d["pub_module"])
 
   # -- Names -----------------------------------------------------------------
 
@@ -737,7 +740,7 @@ class Graph:
       role=self.role(row),
       path=row.get("pub_notes"),
       is_abstract=row["pub_is_abstract"],
-      implemented_by=sorted(d["pub_module"] for d in self.rows.module_dependencies if d["pub_kind"] == "INHERITS" and d["pub_dependency"] == name) if row["pub_is_abstract"] else [],
+      implemented_by=sorted(self.implementers.get(name, [])),
       depends_on=sorted("%s %s" % (d["pub_kind"], d["pub_dependency"]) for d in self.rows.module_dependencies if d["pub_module"] == name),
       functions=sorted(f["pub_name"] for f in self.by_module.get(key, [])),
       operations=sorted(self.operations[_key(o["ref_operation_guid"])]["pub_op"] for o in self.called.get(key, [])),
@@ -899,14 +902,15 @@ class PackageCheck:
       standing = {(f.rule, f.place, f.text) for f in self._code_findings(self.deployed, {p: s for p, s in self.sources.items() if p not in {f.path for f in self.files}})}
       added = [f for f in added if (f.rule, f.place, f.text) not in standing]
     self.findings += added
-    existing = {c["pub_name"] for c in self.graph.rows.components}
+    components = self._components(declared)
+    shown = {c.name for c in components}
     return PackageReport(
       package=self.package,
       is_compliant=not self.findings and not self.unchecked,   # what was not checked is not known to comply
       findings=self.findings,
       unchecked=sorted(self.unchecked),
-      components=self._components(declared),
-      existing=[GraphRule(name=c.name, text=c.responsibility or "") for c in self.graph.component_list() if c.name in existing and c.package != self.package],
+      components=components,
+      existing=[GraphRule(name=c["pub_name"], text=c.get("pub_notes") or "") for c in sorted(self.graph.rows.components, key=lambda c: c["pub_name"]) if c["pub_name"] not in shown],
     )
 
   # -- Code ------------------------------------------------------------------
@@ -1089,6 +1093,14 @@ class PackageCheck:
         self._find("operation", "%s %s" % (self.reflection.classes[module]["path"], module), "%s has no row" % op)
 
   def _check_urns(self, declared: dict[str, list[dict]]) -> None:
+    for table, mapping, column, text in (
+      ("etg.urn_domains", "etg.urn_domains_roles", "ref_domain_guid", "domain %s has no role"),
+      ("etg.urn_subdomains", "etg.urn_subdomains_entitlements", "ref_subdomain_guid", "subdomain %s has no entitlement"),
+    ):
+      gated = {_key(g.get(column)) for g in declared.get(mapping, [])}
+      for row in declared.get(table, []):
+        if _key(row["key_guid"]) not in gated:
+          self._find("urn", row["_place"], text % row.get("pub_name") + ": nothing in it can be called")
     functions = {deterministic_guid(self.namespace, "modules_functions", "%s.%s" % (f["module"], f["name"])): f for f in self.reflection.functions}
     for u in declared.get("etg.urn_functions", []):
       f = functions.get(_key(u.get("ref_module_function_guid")))
@@ -1121,13 +1133,16 @@ class PackageCheck:
     for c, d, k in r.component_edges():
       needs.setdefault(c, []).append("%s %s" % (k, d))
     out = []
-    for component in sorted({r.component(n) or "" for n in r.order if self._owned(n)} | {c.get("pub_name") or "" for c in declared.get("etg.components", [])}):
+    # Only what the submission touches, each component whole; read_structure
+    # answers the rest.
+    given = {f.path for f in self.files}
+    for component in sorted({r.component(n) or "" for n in r.order if r.classes[n]["path"] in given} | {c.get("pub_name") or "" for c in declared.get("etg.components", [])}):
       out.append(GraphComponent(
         name=component, package=self.package, responsibility=notes.get(component),
         depends_on=sorted(needs.get(component, [])),
         modules=[GraphModule(
           name=n, role=r.role(n), path=r.classes[n]["path"], is_abstract=r.classes[n]["abstract"],
-          implemented_by=sorted(children.get(n, [])) if r.classes[n]["abstract"] else [],
+          implemented_by=sorted(children.get(n, [])),
           depends_on=sorted(depends.get(n, [])),
           functions=sorted(functions.get(n, [])),
           operations=sorted(operations.get(n, [])),

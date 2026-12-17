@@ -7,7 +7,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from server.kernel import SecurityContext
-from . import BaseGatewayProvider, IoRequest, IoResponse
+from . import BaseGatewayProvider, IoRequest, IoResponse, read_body
 from ..auth_operations_module import CredentialRefused
 from ..rpc_execution_module import RpcRequest, RpcResponse
 
@@ -68,6 +68,7 @@ RPC_MODEL = "rpc_request"
 BEARER = "Bearer "
 STATUS = {
   "MALFORMED_OP": 400,
+  "INVALID_INPUT": 400,
   "NO_IDENTITY": 401,
   "REVOKED": 401,
   "DISABLED_ACCOUNT": 401,
@@ -76,6 +77,7 @@ STATUS = {
   "PROVIDER_UNAVAILABLE": 503,
 }
 FAILED = "FAILED"
+TOO_LARGE = "TOO_LARGE"
 
 
 class RpcGatewayProvider(BaseGatewayProvider):
@@ -84,12 +86,14 @@ class RpcGatewayProvider(BaseGatewayProvider):
     dispatch: Callable[[SecurityContext, RpcRequest], Awaitable[RpcResponse]],
     session: Callable[[], SecurityContext | None],
     resolve: Callable[[str], Awaitable[SecurityContext]],
-    refuse: Callable[[str, str, str], Awaitable[None]],
+    refuse: Callable[..., Awaitable[None]],
+    body_limit: int,
   ):
     self._dispatch = dispatch
     self._session = session
     self._resolve = resolve
     self._refuse = refuse
+    self._body_limit = body_limit
 
   async def connect(self):
     pass
@@ -125,8 +129,12 @@ class RpcGatewayProvider(BaseGatewayProvider):
   async def post_rpc(self, http_request: Request) -> JSONResponse:
     correlation_key = str(uuid.uuid4()).upper()
     try:
+      raw = await read_body(http_request, self._body_limit)
+      if raw is None:
+        logger.warning("POST /rpc refused (%s): %s", correlation_key, TOO_LARGE)
+        return JSONResponse(status_code=413, content={"error": TOO_LARGE})
       try:
-        body = await http_request.json()
+        body = json.loads(raw)
       except Exception:
         body = None
       urn = body.get("urn") if isinstance(body, dict) else None

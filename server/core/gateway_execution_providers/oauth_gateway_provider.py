@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl
 from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from . import BaseGatewayProvider, IoRequest, IoResponse, RouteRow
+from . import BaseGatewayProvider, IoRequest, IoResponse, RouteRow, read_body
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
@@ -39,6 +39,7 @@ PAGE = "PAGE"
 # RPC's reason to the protocol's: RFC 6749 5.2, RFC 8707 2.
 ERRORS = {
   "MALFORMED_OP": (400, "invalid_request"),
+  "INVALID_INPUT": (400, "invalid_request"),
   "INVALID_REQUEST": (400, "invalid_request"),
   "INVALID_CLIENT": (401, "invalid_client"),
   "INVALID_GRANT": (400, "invalid_grant"),
@@ -71,9 +72,10 @@ a:hover, a:focus { background: #f0f0f0; }
 
 
 class OauthGatewayProvider(BaseGatewayProvider):
-  def __init__(self, dispatch: Callable[[IoRequest], Awaitable[IoResponse]], address: Callable[[str], RouteRow]):
+  def __init__(self, dispatch: Callable[[IoRequest], Awaitable[IoResponse]], address: Callable[[str], RouteRow], body_limit: int):
     self._dispatch = dispatch
     self._address = address
+    self._body_limit = body_limit
 
   async def connect(self):
     pass
@@ -111,8 +113,11 @@ class OauthGatewayProvider(BaseGatewayProvider):
     if row.pub_request == QUERY:
       pairs = http_request.query_params.multi_items()
     elif row.pub_request == FORM:
+      body = await read_body(http_request, self._body_limit)
+      if body is None:
+        return None
       try:
-        pairs = parse_qsl((await http_request.body()).decode("utf-8"), keep_blank_values=True)
+        pairs = parse_qsl(body.decode("utf-8"), keep_blank_values=True)
       except UnicodeDecodeError:
         return None
     else:
