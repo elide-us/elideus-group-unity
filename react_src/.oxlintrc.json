@@ -1,0 +1,12 @@
+{
+  // Naming any plugin replaces the default set, so the three defaults are listed with react.
+  "plugins": ["typescript", "unicorn", "oxc", "react"],
+  "options": {
+    "typeAware": true
+  },
+  "ignorePatterns": ["node_modules"],
+  "rules": {
+    "react/rules-of-hooks": "error",
+    "react/exhaustive-deps": "error"
+  }
+}

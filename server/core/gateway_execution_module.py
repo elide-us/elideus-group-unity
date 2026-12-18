@@ -3,7 +3,7 @@ import logging
 import uuid
 
 from fastapi import FastAPI
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, Mount
 from pydantic import ValidationError
 
 from server.kernel import BaseModule, SecurityContext, kernel_context
@@ -64,8 +64,10 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # and binds every LIVE row whose module is one of its providers to that provider's
 # method on the app; then the app's whole route list must equal the LIVE rows, in
 # order, by path, name, methods, module and function. A SETUP row describes the
-# setup utility, which binds its own, and is skipped here. A LIVE row that is not a
-# ROUTE, a row with no method, a path and method declared twice, a function
+# setup utility, which binds its own, and is skipped here. A MOUNT row is a file
+# tree main.py puts on the app (the client's assets): never bound here, compared
+# by path and name. A LIVE row that is neither kind, a ROUTE with no method, a
+# MOUNT with a method or a function, a path and method declared twice, a function
 # that is missing or private, a proxied address whose urn function RPC does
 # not have, or any difference stops the boot. An address is
 # bound from startup and opens at seal like any channel: it refuses until the
@@ -149,8 +151,9 @@ MAX_LENGTH_KEY = "discord_message_max_length"
 BODY_LIMIT_KEY = "gateway_body_max_bytes"
 # The workflow definition that keeps the Discord guild registry in line with the client.
 GUILD_SYNC = "discord_guild_sync"
-# The one route_kind member the gateway binds, and the one route_mode member.
+# The route_kind member the gateway binds, the one main.py puts on the app, and the one route_mode member.
 ROUTE_KIND = "ROUTE"
+MOUNT_KIND = "MOUNT"
 ROUTE_MODE = "LIVE"
 
 
@@ -255,6 +258,11 @@ class GatewayExecutionModule(BaseModule):
     claimed: set[tuple[str, str]] = set()
     bound = 0
     for row in rows:
+      if row.pub_kind == MOUNT_KIND:
+        if row.pub_methods or row.pub_function:
+          raise RuntimeError("address %s is a %s and declares a method or a function" % (row.pub_name, MOUNT_KIND))
+        # Not bound here: it must already be on the app, compared below.
+        continue
       if row.pub_kind != ROUTE_KIND:
         raise RuntimeError("address %s is a %s: the gateway binds %s only" % (row.pub_name, row.pub_kind, ROUTE_KIND))
       if not row.pub_methods:
@@ -282,6 +290,11 @@ class GatewayExecutionModule(BaseModule):
     if len(routes) != len(rows):
       raise RuntimeError("the server answers %d addresses and %d are declared" % (len(routes), len(rows)))
     for route, row in zip(routes, rows):
+      if row.pub_kind == MOUNT_KIND:
+        answered = (type(route).__name__, getattr(route, "path", None), getattr(route, "name", None))
+        if answered != (Mount.__name__, row.pub_path, row.pub_name):
+          raise RuntimeError("address %d (%s) is declared as a %s at %s and the server answers %s" % (row.pub_ordinal, row.pub_name, MOUNT_KIND, row.pub_path, answered))
+        continue
       if not isinstance(route, APIRoute):
         raise RuntimeError("address %d (%s): the server has a %s at that place, not a function route" % (row.pub_ordinal, row.pub_name, type(route).__name__))
       endpoint = route.endpoint

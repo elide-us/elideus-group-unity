@@ -2,7 +2,7 @@ set -e
 
 rm -rf /app/tests \
        /app/scripts \
-       /app/react_app \
+       /app/react_src \
        /app/*.cmd \
        /app/*.md \
        /app/*.txt \

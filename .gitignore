@@ -215,3 +215,7 @@ __marimo__/
 
 # Apple
 .DS_Store
+
+# React client: installed packages, and the build Vite writes from react_src
+node_modules/
+react_app/
