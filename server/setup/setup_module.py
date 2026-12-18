@@ -1,9 +1,10 @@
-import asyncio, glob, gzip, html, json, logging, os, re, uuid
+import asyncio, glob, gzip, hmac, html, json, logging, os, re, secrets, uuid
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
-from server.helpers import discover_classes
+from server.core.auth_execution_providers.microsoft_identity_provider import MicrosoftIdentityProvider
+from server.helpers import deterministic_guid, discover_classes
 from server.kernel import BaseModule, DATABASE_VERSION, SecurityContext, kernel_context
 from server.kernel.database_execution_providers import BaseDatabaseManagementWorker, BaseDatabaseTransactionProvider
 
@@ -16,21 +17,30 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # it, no module is loaded and nothing seals. There may be no database to read,
 # so it stands on no other module and takes what it needs from migrations/ in
 # the image: the installer, the version scripts, and the query texts in
-# kernel.json.gz.
+# kernel.json.gz and core.json.gz.
 #
 # The page is the whole site in setup mode. The database step starts with the
 # server; each of the others waits for its button:
 #   1. Database       blank: the installer. Older: the version scripts, in order.
-#   2. Administrator  stub (see _initialize_admin)
+#   2. Administrator  none yet: the first sign-in becomes it (see _claim_admin)
 #   3. Packages       reports only (see _update_packages)
 #
-# A utility beside the application, not part of it: its two addresses are bound
-# here by hand, and etg.http_routes describes them as SETUP rows (Aaron
+# The administrator's sign-in is the person's, in their browser: the page's
+# button goes to Microsoft, and Microsoft sends the browser back here with a
+# code. What is written is what the REPL's init admin writes. The page is open
+# to anyone while the flag is on, so nothing is written once an administrator
+# exists.
+#
+# A utility beside the application, not part of it: its three addresses are
+# bound here by hand, and etg.http_routes describes them as SETUP rows (Aaron
 # 2026-12-17). In live mode it is loaded and listed like any module, and idle.
 # ----------------------------------------------------------------------------
 
 MIGRATIONS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "migrations")
 VERSION_SCRIPT = re.compile(r"v(\d+\.\d+\.\d+)([a-z]?)_\w+\.sql")
+ADMINISTRATOR_ROLE = "ROLE_GLOBAL_ADMIN"
+# Identity providers the page names and does not offer yet.
+COMING_SOON = ("Discord", "Google", "Apple")
 # The page is a stand-in until the client has setup pages.
 DOCUMENT = """<!doctype html>
 <html lang="en">
@@ -66,8 +76,13 @@ class SetupModule(BaseModule):
     self._provider: BaseDatabaseTransactionProvider | None = None
     self._worker: BaseDatabaseManagementWorker | None = None
     self._context: SecurityContext | None = None
+    self._namespace: uuid.UUID | None = None
     self._installer: str | None = None
     self._queries: dict[str, str] = {}
+    self._identity: MicrosoftIdentityProvider | None = None
+    # The administrator step found none and waits for a sign-in; the state and nonce of the one it sent out.
+    self._offer = False
+    self._sign_in: tuple[str, str] | None = None
 
   async def startup(self):
     self.raise_ready()
@@ -87,10 +102,14 @@ class SetupModule(BaseModule):
     self.app.router.routes.clear()
     self.app.add_api_route("/", self.read_page, methods=["GET"], name="setup_page")
     self.app.add_api_route("/", self.run_step, methods=["POST"], name="setup_step")
+    # Where Microsoft sends the browser back: the path of ENTRA_AUTH_REDIRECT.
+    self.app.add_api_route("/oauth/callback/microsoft", self.complete_sign_in, methods=["GET"], name="setup_sign_in")
     logger.info("Setup mode: no module is loaded and nothing seals; the site is the setup page")
     self._task = asyncio.create_task(self._run(*self._steps[0]))
 
   async def close(self) -> None:
+    if self._identity is not None:
+      await self._identity.disconnect()
     if self._provider is not None:
       await self._provider.disconnect()
 
@@ -102,7 +121,12 @@ class SetupModule(BaseModule):
     elif step < len(self._steps):
       if self._failed:
         lines.append("<p>That step failed. The log has the reason.</p>")
-      lines.append('<form method="post" action="/?step=%d"><button>%s</button></form>' % (step, self._steps[step][0]))
+      if self._offer:
+        lines.append("<p>There is no administrator. The first sign-in becomes it.</p>")
+        lines.append('<form method="post" action="/?step=%d"><button>Sign in with Microsoft</button></form>' % step)
+        lines += ["<p><button disabled>%s: coming soon</button></p>" % name for name in COMING_SOON]
+      else:
+        lines.append('<form method="post" action="/?step=%d"><button>%s</button></form>' % (step, self._steps[step][0]))
     else:
       lines.append("<p><strong>The server is updated. Set SETUP_ENABLED to 0 and restart.</strong></p>")
     return HTMLResponse(DOCUMENT % ('<meta http-equiv="refresh" content="2">' if running else "", "\n".join(lines)))
@@ -110,7 +134,22 @@ class SetupModule(BaseModule):
   async def run_step(self, step: int) -> Response:
     # Only the step the page is waiting on: a second press of the same button starts nothing.
     if self._task.done() and step == len(self._results) < len(self._steps):
+      if self._offer:
+        # The step waits on the person: the press goes to Microsoft and comes back to complete_sign_in.
+        self._sign_in = (secrets.token_urlsafe(32), secrets.token_urlsafe(32))
+        return RedirectResponse(self._identity.sign_in_address(*self._sign_in), status_code=303)
       self._task = asyncio.create_task(self._run(*self._steps[step]))
+    return RedirectResponse("/", status_code=303)
+
+  async def complete_sign_in(self, code: str | None = None, state: str | None = None, error: str | None = None) -> Response:
+    # Anyone can call this address. Only the sign-in this page sent out is taken, and once;
+    # anything else leaves a pending one in place, so a stranger cannot cancel it.
+    pending = self._sign_in
+    if pending is None or not self._task.done() or not hmac.compare_digest((state or "").encode("utf-8"), pending[0].encode("utf-8")):
+      logger.warning("Setup: a sign-in came back that this page did not send out; ignored")
+    else:
+      self._sign_in = None
+      self._task = asyncio.create_task(self._run(self._steps[len(self._results)][0], lambda: self._claim_admin(code, error, pending[1])))
     return RedirectResponse("/", status_code=303)
 
   async def _run(self, name: str, action) -> None:
@@ -118,6 +157,9 @@ class SetupModule(BaseModule):
     self._failed = False
     try:
       result = await action()
+      # No result: the step waits on the person and is not done.
+      if result is None:
+        return
       logger.info("Setup: %s", result)
       self._results.append(result)
     except Exception as e:
@@ -141,10 +183,79 @@ class SetupModule(BaseModule):
       raise RuntimeError("the database is at %s after the version scripts, this build needs %s" % (reached, DATABASE_VERSION))
     return "The database is at %s." % reached if reached == version else "Upgraded the database from %s to %s." % (version, reached)
 
-  async def _initialize_admin(self) -> str:
-    # Stub for the first sign-in claiming the administrator. The browser sign-in
-    # in setup mode is not built; until it is, the REPL's init admin does this.
-    return "Administrator: stub, init admin in the REPL does it for now."
+  async def _initialize_admin(self) -> str | None:
+    if await self._administrators():
+      return "An administrator exists. Nothing written."
+    # Before anyone is sent to Microsoft: the rows a grant refers to come with the packages.
+    await self._entitlements()
+    self._identity = MicrosoftIdentityProvider(os.environ["ENTRA_CLIENT_ID"], os.environ["ENTRA_AUTH_SECRET"], os.environ["ENTRA_AUTH_REDIRECT"])
+    await self._identity.connect()
+    self._offer = True
+    return None
+
+  async def _claim_admin(self, code: str | None, error: str | None, nonce: str) -> str:
+    # What the REPL's init admin writes, with its keys, under the setup context
+    # and with no package on any row: the account, its identity, the role and
+    # one grant of every entitlement.
+    if error or not code:
+      raise RuntimeError("Microsoft returned %s" % ("an error" if error else "no code"))
+    token = await self._identity.exchange(code)
+    if token is None:
+      raise RuntimeError("Microsoft refused the code")
+    kid = self._identity.key_id(token)
+    claims = await self._identity.verify(token, next((key for key in await self._identity.fetch_keys() if key.kid == kid), None))
+    if not hmac.compare_digest((claims.nonce or "").encode("utf-8"), nonce.encode("utf-8")):
+      raise RuntimeError("the id_token was not issued for this sign-in")
+    # Read again at the write: the REPL or another instance may have made one since the page offered.
+    if await self._administrators():
+      self._offer = False
+      return "An administrator exists. Nothing written."
+    provider = self._key("primitives_enums", "identity_provider.%s" % claims.provider)
+    link = await self._query("db:system:accounts:identity_read_by_subject:1", (provider, claims.subject))
+    # One object, always: no answer is not "no link".
+    if not isinstance(link, dict) or link.get("ref_user_guid", "") is not None:
+      raise RuntimeError("the identity is already an account, or could not be read as a new one; nothing written")
+    entitlements = await self._entitlements()
+    user, granted = str(uuid.uuid4()).upper(), self._key("system_security_contexts", "setup")
+    try:
+      # Parameter order is the operation's input model order.
+      created = await self._query("db:system:accounts:identity_first_seen:1", (
+        self._key("system_accounts_identities", "%s.%s" % (claims.provider, claims.subject)), user,
+        self._key("primitives_enums", "account_kind.INTERACTIVE"), claims.email, claims.display, provider, claims.subject, claims.tenant,
+        self._key("system_accounts_roles", "%s.%s" % (user, ADMINISTRATOR_ROLE)), self._key("service_security_roles", ADMINISTRATOR_ROLE),
+        self._key("system_accounts_entitlements", "%s.%s" % (user, entitlements[0]["pub_name"])), entitlements[0]["key_guid"], granted,
+      ))
+    except Exception as e:
+      # One transaction, rolled back whole. The error text can carry the subject: its type only.
+      raise RuntimeError("the administrator's rows were refused (%s)" % type(e).__name__) from None
+    if not isinstance(created, dict) or str(created.get("key_guid")).upper() != user:
+      raise RuntimeError("db:system:accounts:identity_first_seen:1 did not answer with the account it created")
+    self._offer = False
+    # No operation grants them all at once, so the rest follow one by one: a failure leaves fewer grants, never more.
+    missed = [entitlement["pub_name"] for entitlement in entitlements[1:] if await self._provider.execute(
+      self._queries["db:system:accounts:entitlement_grant:1"],
+      (self._key("system_accounts_entitlements", "%s.%s" % (user, entitlement["pub_name"])), None, user, entitlement["key_guid"], granted),
+      self._context.key_guid) != 1]
+    if missed:
+      raise RuntimeError("the administrator is in place without %s: grant them by hand" % ", ".join(missed))
+    return "Initialized the administrator."
+
+  async def _administrators(self) -> list:
+    # First login claims admin: the enabled INTERACTIVE accounts holding the role, as the live boot counts them.
+    return await self._query("db:system:accounts:role_read_administrators:1", (
+      self._key("service_security_roles", ADMINISTRATOR_ROLE), self._key("primitives_enums", "account_kind.INTERACTIVE"))) or []
+
+  async def _entitlements(self) -> list:
+    rows = await self._query("db:service:security:entitlement_read_all:1", None)
+    if not rows:
+      raise RuntimeError("the entitlement catalogue is empty: install the packages before the administrator")
+    return rows
+
+  def _key(self, entity: str, natural: str) -> str:
+    return deterministic_guid(self._namespace, entity, natural)
+
+  async def _query(self, operation: str, params: tuple | None):
+    return await self._provider.query(self._queries[operation], params, self._context.key_guid)
 
   async def _update_packages(self) -> str:
     # Stand-in for the package update: fetch the latest published packages from
@@ -157,10 +268,15 @@ class SetupModule(BaseModule):
   async def _connect(self) -> None:
     # The newest folder with exports: a version's own packages can only be made after it has run.
     release = max(glob.glob(os.path.join(MIGRATIONS, "v*", "kernel.json.gz")), key=lambda path: _version(os.path.basename(os.path.dirname(path))))
-    self._installer = max(glob.glob(os.path.join(os.path.dirname(release), "installer_*.sql")))
-    with gzip.open(release, "rt", encoding="utf-8") as f:
-      operations = [row["data"] for row in json.load(f)["rows"] if row["table"] == "db_operations"]
-    self._context = kernel_context(uuid.UUID(os.environ["NS_HASH"]), "setup")
+    folder = os.path.dirname(release)
+    self._installer = max(glob.glob(os.path.join(folder, "installer_*.sql")))
+    operations = []
+    # The administrator's operations are core's.
+    for name in ("kernel.json.gz", "core.json.gz"):
+      with gzip.open(os.path.join(folder, name), "rt", encoding="utf-8") as f:
+        operations += [row["data"] for row in json.load(f)["rows"] if row["table"] == "db_operations"]
+    self._namespace = uuid.UUID(os.environ["NS_HASH"])
+    self._context = kernel_context(self._namespace, "setup")
 
     providers = discover_classes("server.kernel.database_execution_providers", "_provider")
     workers = discover_classes("server.kernel.database_execution_providers", "_worker")
