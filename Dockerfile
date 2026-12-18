@@ -1,4 +1,16 @@
 # -----------------------------------------------------------------------------
+# Build the React client
+# -----------------------------------------------------------------------------
+FROM node:26-trixie AS builder
+
+WORKDIR /app/react_src
+
+COPY react_src/ ./
+
+RUN npm ci
+RUN npm run build
+
+# -----------------------------------------------------------------------------
 # Setup Microsoft ODBC for Linux binaries
 # -----------------------------------------------------------------------------
 FROM python:3.13-trixie
@@ -36,6 +48,7 @@ RUN python -m venv $VIRTUAL_ENV \
 # Deploy Build Artifacts and Cleanup
 # -----------------------------------------------------------------------------
 COPY . /app
+COPY --from=builder /app/react_app /app/react_app
 
 RUN chmod +x /app/docker_cleanup.sh \
     && /app/docker_cleanup.sh
