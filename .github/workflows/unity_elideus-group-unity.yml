@@ -6,7 +6,7 @@ name: Build and deploy container app to Azure Web App - elideus-group-unity
 on:
   push:
     branches:
-      - 'main'
+      - 'unity'
   workflow_dispatch:
 
 jobs:
