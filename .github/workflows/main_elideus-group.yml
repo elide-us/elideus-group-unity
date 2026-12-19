@@ -1,7 +1,7 @@
 # Docs for the Azure Web Apps Deploy action: https://github.com/Azure/webapps-deploy
 # More GitHub Actions for Azure: https://github.com/Azure/actions
 
-name: Build and deploy container app to Azure Web App - elideus-group-unity
+name: Build and deploy container app to Azure Web App - elideus-group
 
 on:
   push:
@@ -25,15 +25,15 @@ jobs:
         uses: docker/login-action@v2
         with:
           registry: elideus.azurecr.io/
-          username: ${{ secrets.AZUREAPPSERVICE_CONTAINERUSERNAME_430B03F20E874535817DA271578377A0 }}
-          password: ${{ secrets.AZUREAPPSERVICE_CONTAINERPASSWORD_E60D860A5B094ED69741B8970AC5CB44 }}
+          username: ${{ secrets.AZUREAPPSERVICE_CONTAINERUSERNAME_7AE7C5761F42404C8AE4EE45380C04AA }}
+          password: ${{ secrets.AZUREAPPSERVICE_CONTAINERPASSWORD_FAFB9CD3F70443818760E4A11BD99E58 }}
 
       - name: Build and push container image to registry
         uses: docker/build-push-action@v3
         with:
           context: .
           push: true
-          tags: elideus.azurecr.io/${{ secrets.AZUREAPPSERVICE_CONTAINERUSERNAME_430B03F20E874535817DA271578377A0 }}/elideus/elideus-group-unity:${{ github.sha }}
+          tags: elideus.azurecr.io/${{ secrets.AZUREAPPSERVICE_CONTAINERUSERNAME_7AE7C5761F42404C8AE4EE45380C04AA }}/elideus/elideus-group-prod:${{ github.sha }}
           file: ./Dockerfile
 
   deploy:
@@ -47,7 +47,7 @@ jobs:
         id: deploy-to-webapp
         uses: azure/webapps-deploy@v2
         with:
-          app-name: 'elideus-group-unity'
+          app-name: 'elideus-group'
           slot-name: 'Production'
-          images: 'elideus.azurecr.io/${{ secrets.AZUREAPPSERVICE_CONTAINERUSERNAME_430B03F20E874535817DA271578377A0 }}/elideus/elideus-group-unity:${{ github.sha }}'
-          publish-profile: ${{ secrets.AZUREAPPSERVICE_PUBLISHPROFILE_683DCF45E9414E8781ACB339C67BD977 }}
+          images: 'elideus.azurecr.io/${{ secrets.AZUREAPPSERVICE_CONTAINERUSERNAME_7AE7C5761F42404C8AE4EE45380C04AA }}/elideus/elideus-group-prod:${{ github.sha }}'
+          publish-profile: ${{ secrets.AZUREAPPSERVICE_PUBLISHPROFILE_7FF804DF566B451AB1BF7546F7841937 }}
