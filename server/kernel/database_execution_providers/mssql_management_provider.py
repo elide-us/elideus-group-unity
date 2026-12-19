@@ -9,6 +9,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 
 _BATCH_SEPARATOR = re.compile(r"^[ \t]*GO[ \t]*$", re.IGNORECASE | re.MULTILINE)
 _PROCEDURE_HEADER = re.compile(r"^\s*CREATE\s+(?:OR\s+ALTER\s+)?PROC(?:EDURE)?\b", re.IGNORECASE)
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 # constraint_disposition (hard-coded map): Mirrors the enum rows until the
 # lookup is resolved by enum value. 0 NO_ACTION emits no clause.
@@ -27,6 +28,10 @@ class MssqlManagementProvider(ComposedDatabaseManagementProvider):
     match target:
       case "create_table":
         return await self._generate_create_table(context, params["table"])
+      case "create_missing":
+        return self._generate_create_missing(**params)
+      case "merge_row":
+        return self._generate_merge_row(params["schema"], params["table"], params["columns"])
       case _:
         logger.error("Unknown generate target '%s'", target)
         return None
@@ -80,11 +85,54 @@ class MssqlManagementProvider(ComposedDatabaseManagementProvider):
        FOR JSON PATH, INCLUDE_NULL_VALUES"""
     return await self._provider.query(sql, (table,), context.key_guid)
 
+  def _generate_create_missing(self, tables: list[dict], columns: list[dict], indexes: list[dict], index_columns: list[dict],
+                               constraints: list[dict], constraint_columns: list[dict], procedures: list[dict],
+                               physical_tables: list[dict], physical_procedures: list[dict]) -> str | None:
+    # Create only: the script for every declared table and procedure the engine
+    # does not hold, None when it holds them all. A changed column, index,
+    # constraint or body of an object that exists is not applied, and nothing
+    # is dropped. The caller reads the rows; this reads nothing.
+    held = {"%s.%s" % (t["ss_name"], t["st_name"]) for t in physical_tables}
+    missing = [t for t in tables if "%s.%s" % (t["pub_schema"], t["pub_name"]) not in held]
+    batches = []
+    if missing:
+      by_key = {t["key_guid"]: t for t in tables}
+      keys = {t["key_guid"] for t in missing}
+      lines = [self._build_create_table(t, columns) for t in missing]
+      lines += [self._build_create_index(i, by_key[i["ref_table_guid"]], index_columns) for i in indexes if i["ref_table_guid"] in keys]
+      # Foreign keys last: the table one refers to may be among these.
+      for foreign in (False, True):
+        for c in constraints:
+          if c["ref_table_guid"] not in keys or (c["pe_name"] == "FOREIGN_KEY") != foreign:
+            continue
+          referenced = by_key.get(c.get("ref_referenced_table_guid"))
+          if foreign and referenced is None:
+            raise ValueError("%s: no declared table for the one it refers to" % c["pub_name"])
+          lines.append(self._build_constraint(c, by_key[c["ref_table_guid"]], referenced, constraint_columns))
+      batches.append("\n".join(lines))
+    # A procedure is alone in its batch, after the tables its body names.
+    held = {"%s.%s" % (p["ss_name"], p["sp_name"]) for p in physical_procedures}
+    batches += [self._build_procedure_body(p) for p in procedures if "%s.%s" % (p["pub_schema"], p["pub_name"]) not in held]
+    return "\nGO\n".join(batches) or None
+
+  def _generate_merge_row(self, schema: str, table: str, columns: list[str]) -> str:
+    # One row by its key, one parameter a column in the order given: inserted,
+    # or every other column set. The statement the REPL's install writes.
+    for name in [schema, table] + columns:
+      if not _NAME.fullmatch(name):
+        raise ValueError("not a name: %r" % name)
+    listed = ", ".join("[%s]" % c for c in columns)
+    return "MERGE INTO [%s].[%s] AS T USING (SELECT %s) AS S (%s) ON T.[key_guid] = S.[key_guid] WHEN MATCHED THEN UPDATE SET %s WHEN NOT MATCHED THEN INSERT (%s) VALUES (%s);" % (
+      schema, table, ", ".join("?" for _ in columns), listed,
+      ", ".join("T.[%s] = S.[%s]" % (c, c) for c in columns if c != "key_guid") or "T.[key_guid] = S.[key_guid]",
+      listed, ", ".join("S.[%s]" % c for c in columns),
+    )
+
   # -- DDL builders (protected) ----------------------------------------------
   # The MSSQL text of a declared table, index, constraint or procedure, from
-  # contract rows as the db:contracts:db read operations return them. Not
-  # reached from generate or alter yet; the REPL keeps its own copy until
-  # install drives the DDL workflow.
+  # contract rows as the db:contracts:db read operations return them. Reached
+  # from generate's create_missing, which setup calls; the REPL keeps its own
+  # copy as the backup (Aaron 2026-12-18).
 
   def _upper_sql_functions(self, expr: str | None) -> str | None:
     if not expr:
