@@ -52,10 +52,15 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # as anonymous. Everything else runs under the session. The gateway decides
 # nothing else: every other gate is RPC's.
 #
-# The OAuth channel only proxies: each of its addresses becomes one request on
-# the RPC channel, to the urn function its row names. The MCP channel is
-# constructed as the RPC channel is, with a resolver that accepts an MCP
-# access token alone and builds the context on channel MCP.
+# The OAuth channel only proxies: each of its addresses becomes one RPC
+# dispatch, to the urn function its row names, under a second context the
+# gateway mints at seal beside the session: the same anonymous account,
+# channel OAUTH, sealed, in memory. It is constructed as the RPC channel is,
+# with a getter for that context and no credential resolver: an OAuth address
+# speaks for no account, and its channel is that context's, never anything a
+# request says. The MCP channel is constructed as the RPC channel is, with a
+# resolver that accepts an MCP access token alone and builds the context on
+# channel MCP.
 #
 # The server's addresses are the gateway's: each is a row of etg.http_routes
 # naming the module that owns it and the function that answers, and the row
@@ -83,18 +88,20 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #
 #   startup()    construct the providers with their configuration and the
 #                bot token (the RPC provider with the dispatch callable, the
-#                session getter and the denial writer), set the Discord guild
+#                session getter and the denial writer; the OAuth provider
+#                with the OAuth context's getter), set the Discord guild
 #                callbacks, bind the addresses, and start the workers (the
 #                Discord one waits for the seal); no Discord connection
-#   on_seal()    mint the anonymous RPC session; connect Discord (a provider
-#                that cannot connect raises and stops the seal), then declare
-#                discord_guild_sync under the kernel context. The seal
-#                completes only after every on_seal(), so the worker's first
-#                pass finds Discord connected.
-#   on_unseal()  drop the RPC session (every inbound request is refused from
-#                here on), mark the gateway draining (send() refuses from here
-#                on), stop the workers, drain what is queued best-effort
-#                through the same pass the worker runs, disconnect
+#   on_seal()    mint the anonymous RPC session and the OAuth context;
+#                connect Discord (a provider that cannot connect raises and
+#                stops the seal), then declare discord_guild_sync under the
+#                kernel context. The seal completes only after every
+#                on_seal(), so the worker's first pass finds Discord connected.
+#   on_unseal()  drop the RPC session and the OAuth context (every inbound
+#                request is refused from here on), mark the gateway draining
+#                (send() refuses from here on), stop the workers, drain what
+#                is queued best-effort through the same pass the worker runs,
+#                disconnect
 #   shutdown()   teardown
 #
 # -- Contract ----------------------------------------------------------------
@@ -117,8 +124,8 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #   anonymous account key. OAUTH_ISSUER = the address MCP clients connect to)
 #   KernelConfigurationModule (the discord_* configuration rows and
 #   gateway_body_max_bytes, the most any inbound request may carry)
-#   KernelSecurityOperationsModule (mints the session and the bearer
-#   contexts, writes the gateway's denials)
+#   KernelSecurityOperationsModule (mints the session, the OAuth context and
+#   the bearer contexts, writes the gateway's denials)
 #   AuthOperationsModule (resolve_bearer, resolve_access_token: the account a
 #   bearer or an MCP access token speaks for)
 #   RpcOperationsModule (the RPC provider's dispatch)
@@ -136,6 +143,7 @@ MCP = "mcp"
 ANONYMOUS = "anonymous"
 SESSION_CHANNEL = "RPC"
 MCP_SESSION_CHANNEL = "MCP"
+OAUTH_SESSION_CHANNEL = "OAUTH"
 WORKER = "discord_gateway_worker"
 MCP_WORKER = "mcp_gateway_worker"
 SECRET = "DISCORD_SECRET"
@@ -174,6 +182,7 @@ class GatewayExecutionModule(BaseModule):
     self._namespace: uuid.UUID | None = None
     self._kernel: SecurityContext | None = None
     self._session: SecurityContext | None = None
+    self._oauth_session: SecurityContext | None = None
     self._system_channel_id: int = 0
     self._connected = False
     self._draining = False
@@ -223,7 +232,7 @@ class GatewayExecutionModule(BaseModule):
       elif channel == RPC:
         self._providers[channel] = provider(self._rpc.dispatch, self._session_context, self._resolve_credential, self._refuse, body_limit)
       elif channel == OAUTH:
-        self._providers[channel] = provider(self.dispatch, self._address, body_limit)
+        self._providers[channel] = provider(self._rpc.dispatch, self._oauth_session_context, self._refuse, body_limit, self._address)
       elif channel == MCP:
         self._providers[channel] = provider(
           self._rpc.dispatch,
@@ -339,6 +348,9 @@ class GatewayExecutionModule(BaseModule):
   def _session_context(self) -> SecurityContext | None:
     return self._session
 
+  def _oauth_session_context(self) -> SecurityContext | None:
+    return self._oauth_session
+
   async def _resolve_credential(self, credential: str) -> SecurityContext:
     # The account a bearer speaks for, in a context built in memory for this
     # request: nothing is written. Auth raises CredentialRefused for a bearer
@@ -378,6 +390,9 @@ class GatewayExecutionModule(BaseModule):
     anonymous = deterministic_guid(self._namespace, "system_accounts_users", ANONYMOUS)
     self._session = self._kernel_security.mint(None, anonymous, anonymous, SESSION_CHANNEL, True)
     logger.info("RPC session context minted")
+    # The OAuth channel's own: the same account, on the channel only the gateway names.
+    self._oauth_session = self._kernel_security.mint(None, anonymous, anonymous, OAUTH_SESSION_CHANNEL, True)
+    logger.info("OAuth session context minted")
     # A provider that cannot connect raises here and stops the seal.
     await self._providers[DISCORD].connect()
     self._connected = True
@@ -386,6 +401,7 @@ class GatewayExecutionModule(BaseModule):
 
   async def on_unseal(self):
     self._session = None
+    self._oauth_session = None
     self._draining = True
     if self._worker is not None:
       await self._worker.stop()
@@ -413,6 +429,7 @@ class GatewayExecutionModule(BaseModule):
     self._queue = None
     self._providers.clear()
     self._session = None
+    self._oauth_session = None
     self._kernel = None
     self._namespace = None
     self._rpc = None

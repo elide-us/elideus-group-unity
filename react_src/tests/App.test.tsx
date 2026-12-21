@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, expect, test, vi } from 'vitest';
 
-import { App, readVersion } from '../src/App';
+import { App, capitalise, readVersion } from '../src/App';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -15,6 +15,19 @@ test('the landing page renders its logo, link buttons, repository and contact', 
     expect(page).toContain(`>${label}</a>`);
   }
   expect(page).toContain('href="mailto:contact@elideusgroup.com"');
+});
+
+test('the footer offers a sign-in control while signed out', () => {
+  const page = renderToStaticMarkup(<App />);
+  // The last footer line, after the contact line: a link-styled button, no address drawn yet.
+  expect(page).toMatch(/contact@elideusgroup\.com<\/a><\/p><p class="MuiTypography-root MuiTypography-body1 [^"]*">/);
+  expect(page).toMatch(/<button class="MuiTypography-root MuiTypography-inherit MuiLink-root MuiLink-underlineNone MuiLink-button [^"]*">Sign in<\/button><\/p><\/div><\/main>$/);
+  expect(page).not.toContain('Sign in with');
+  expect(page).not.toContain('Sign out');
+});
+
+test('a provider member name is shown as the MCP sign-in page shows it', () => {
+  expect(`Sign in with ${capitalise('MICROSOFT')}`).toBe('Sign in with Microsoft');
 });
 
 test('readVersion posts the version urn to /rpc and answers its element', async () => {
