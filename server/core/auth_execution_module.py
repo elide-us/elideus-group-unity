@@ -42,12 +42,15 @@ class SessionTokens(BaseModel):
 
 # ----------------------------------------------------------------------------
 # ProtectedResource, AuthorizationServer, AccessToken, SignInOption,
-# SignInPage (future models): Defined here as stubs until the Setup package
-# generates Pydantic models from the database.
+# SignInPage, SignInStart (future models): Defined here as stubs until the
+# Setup package generates Pydantic models from the database.
 # ----------------------------------------------------------------------------
 # The first three carry the field names their standards fix (RFC 9728, 8414,
 # 6749). SignInPage is what a browser is shown, or where it is sent when
-# redirect is set.
+# redirect is set; refresh_token is set only when a browser's own sign-in
+# opened a session, for the gateway to put in the cookie. SignInStart is where
+# the React page may sign in, and the start token the gateway puts in the
+# start cookie, never in the page's hands.
 
 class ProtectedResource(BaseModel):
   resource: str
@@ -83,6 +86,12 @@ class SignInPage(BaseModel):
   host: str | None
   options: list[SignInOption]
   redirect: str | None
+  refresh_token: str | None
+
+
+class SignInStart(BaseModel):
+  options: list[SignInOption]
+  sign_in_token: str
 
 
 # ----------------------------------------------------------------------------
@@ -129,6 +138,27 @@ class CredentialRefused(Exception):
 # also names its issuer and audience. Until the account is known nothing is
 # kept: the sign-in in progress travels signed in the provider's state.
 #
+# -- Browser sign-in ---------------------------------------------------------
+# The React page signs in through the same provider round trip, and ends in
+# the same session a client's own sign-in opens: channel RPC, lifetime
+# SESSION_SECONDS, fingerprint the device key the page sent to
+# sign_in_options. Both browser steps run only under a context on channel
+# OAUTH, which the OAuth gateway mints and no caller can name; elsewhere
+# (POST /rpc) they are refused (AUTHORIZATION, NO_GRANT) before anything is
+# done. Nothing is kept until the account is known.
+#   sign_in_options answers a start token (key label session-start: the
+#   device key and a random secret), which the gateway keeps in a cookie the
+#   page cannot read; a start token the browser already holds for the same
+#   device key keeps its secret. Each provider's state (label
+#   session-sign-in) carries only the SHA-256 of that secret, never the
+#   device key or the secret.
+#   callback spends the provider's code first, then binds: the start token
+#   the browser brought must hash to the state's. A sign-in started in
+#   another browser does not bind, is refused (IDENTITY, INVALID_REQUEST) and
+#   finds or creates no account. A bound one answers a redirect to '/'
+#   carrying the refresh token, which the gateway writes as the cookie and
+#   nowhere else; refresh and sign_out are the client's own, unchanged.
+#
 # -- Contexts ----------------------------------------------------------------
 # Auth's own database work (the session rows, first-seen) runs under one
 # context minted at seal: actor and principal the SYSTEM automation account,
@@ -158,6 +188,9 @@ class CredentialRefused(Exception):
 #   next load.
 #
 # -- Contract ----------------------------------------------------------------
+#   sign_in_options(context, fingerprint, sign_in_token) -> SignInStart
+#                                        one option per built provider and a
+#                                        start token; OAUTH only; writes nothing
 #   sign_in(context, provider, token, fingerprint) -> SessionTokens
 #   refresh(context, refresh_token, fingerprint) -> SessionTokens
 #   sign_out(context, refresh_token, fingerprint) -> None
@@ -166,7 +199,9 @@ class CredentialRefused(Exception):
 #   authorization_server(context) -> AuthorizationServer
 #   authorize(context, client_id, redirect_uri, response_type, code_challenge,
 #             code_challenge_method, state, resource) -> SignInPage
-#   callback(context, code, state, error) -> SignInPage
+#   callback(context, code, state, error, sign_in_token) -> SignInPage
+#                                        an MCP client's state, or a browser's
+#                                        (OAUTH only, bound by sign_in_token)
 #   token(context, grant_type, code, code_verifier, redirect_uri, client_id,
 #         refresh_token, resource) -> AccessToken
 #   resolve_access_token(token) -> str   the account key; raises CredentialRefused
@@ -190,6 +225,10 @@ AUTHORIZATION = "AUTHORIZATION"
 NO_IDENTITY = "NO_IDENTITY"
 REVOKED = "REVOKED"
 DISABLED_ACCOUNT = "DISABLED_ACCOUNT"
+NO_GRANT = "NO_GRANT"
+# The channel the OAuth gateway's own context carries: a browser sign-in runs there only.
+OAUTH_CHANNEL = "OAUTH"
+SIGN_IN_OPTIONS = "urn:auth:session:sign_in_options:1"
 SIGN_IN = "urn:auth:session:sign_in:1"
 REFRESH = "urn:auth:session:refresh:1"
 SIGN_OUT = "urn:auth:session:sign_out:1"
@@ -342,6 +381,27 @@ class AuthExecutionModule(BaseModule):
 
   # -- RPC functions ---------------------------------------------------------
 
+  async def sign_in_options(self, context: SecurityContext, fingerprint: str, sign_in_token: str | None) -> SignInStart:
+    # Where a browser may sign in, and the start token that binds the sign-in
+    # to this browser. Nothing is written. A start token that does not verify,
+    # has expired or names another device key is no error: a new secret.
+    if not self._on_oauth(context):
+      await self._refuse(context, AUTHORIZATION, NO_GRANT, SIGN_IN_OPTIONS)
+    held = self._start(sign_in_token)
+    secret = held["sec"] if held is not None and held["fpr"] == fingerprint else secrets.token_urlsafe(32)
+    now = int(time.time())
+    start = jwt.encode({"fpr": fingerprint, "sec": secret, "iat": now, "exp": now + self._sign_in_seconds}, self._key("session-start"), algorithm=BEARER_ALGORITHM)
+    binding = self._binding(secret)
+    options = []
+    for name in sorted(self._providers):
+      nonce = secrets.token_urlsafe(16)
+      signed = jwt.encode({"sth": binding, "prv": name, "non": nonce, "iat": now, "exp": now + self._sign_in_seconds}, self._key("session-sign-in"), algorithm=BEARER_ALGORITHM)
+      try:
+        options.append(SignInOption(provider=name, address=self._providers[name].sign_in_address(signed, nonce)))
+      except NotImplementedError:
+        pass  # this provider is not built
+    return SignInStart(options=options, sign_in_token=start)
+
   async def sign_in(self, context: SecurityContext, provider: str, token: str, fingerprint: str) -> SessionTokens:
     account, claims = await self._identify(context, provider, token, None, SIGN_IN)
     session = str(uuid.uuid4()).upper()
@@ -418,22 +478,19 @@ class AuthExecutionModule(BaseModule):
         options.append(SignInOption(provider=name, address=self._providers[name].sign_in_address(signed, nonce)))
       except NotImplementedError:
         pass  # this provider is not built
-    return SignInPage(client=client["pub_name"], host=urlsplit(registered).hostname, options=options, redirect=None)
+    return SignInPage(client=client["pub_name"], host=urlsplit(registered).hostname, options=options, redirect=None, refresh_token=None)
 
-  async def callback(self, context: SecurityContext, code: str | None, state: str | None, error: str | None) -> SignInPage:
-    await self._require_text(context, CALLBACK, HANDED_TEXT_LENGTH, code, state, error)
-    try:
-      started = jwt.decode(state or "", self._key("oauth-sign-in"), algorithms=[BEARER_ALGORITHM], options={"require_exp": True, "require_iat": True})
-    except Exception:
-      await self._refuse(context, IDENTITY, INVALID_REQUEST, CALLBACK)
+  async def callback(self, context: SecurityContext, code: str | None, state: str | None, error: str | None, sign_in_token: str | None) -> SignInPage:
+    await self._require_text(context, CALLBACK, HANDED_TEXT_LENGTH, code, state, error, sign_in_token)
+    started = self._started(state, "oauth-sign-in")
+    if started is None:
+      started = self._started(state, "session-sign-in")
+      if started is None:
+        await self._refuse(context, IDENTITY, INVALID_REQUEST, CALLBACK)
+      return await self._browser_session(context, code, error, sign_in_token, started)
     name = started["prv"]
     try:
-      if code is None:
-        logger.warning("%s sent a sign-in back without a code: %r", name, (error or "")[:64])
-        await self._refuse(context, IDENTITY, NO_IDENTITY, CALLBACK)
-      token = await self._guarded(name, lambda: self._providers[name].exchange(code))
-      if token is None:
-        await self._refuse(context, IDENTITY, NO_IDENTITY, CALLBACK)
+      token = await self._exchanged(context, code, error, started)
       account, claims = await self._identify(context, name, token, started["non"], CALLBACK)
     except AccessDenied:
       return self._sent_back(started, {"error": "access_denied"})
@@ -446,6 +503,27 @@ class AuthExecutionModule(BaseModule):
     await self._open_session(session, account, claims, MCP_CHANNEL, self._client_fingerprint(started["cid"]), self._key("mcp-code:" + grant), self._grant_seconds)
     logger.info("MCP session opened (%s, client %s)", name, started["cid"])
     return self._sent_back(started, {"code": grant})
+
+  async def _browser_session(self, context: SecurityContext, code: str | None, error: str | None, sign_in_token: str | None, started: dict) -> SignInPage:
+    # A browser's sign-in coming back. There is no client address to tell a
+    # refusal to: it is RPC's to answer. The code is spent before the binding
+    # is judged, so a code sent back through another browser is used up
+    # either way; a sign-in that does not bind finds or creates no account.
+    # The session is a client's own, keyed to the device key of the start.
+    if not self._on_oauth(context):
+      await self._refuse(context, AUTHORIZATION, NO_GRANT, CALLBACK)
+    if not all(isinstance(started.get(name), str) for name in ("sth", "prv", "non")):
+      await self._refuse(context, IDENTITY, INVALID_REQUEST, CALLBACK)
+    token = await self._exchanged(context, code, error, started)
+    start = self._start(sign_in_token)
+    if start is None or not hmac.compare_digest(self._binding(start["sec"]).encode("utf-8"), started["sth"].encode("utf-8")):
+      await self._refuse(context, IDENTITY, INVALID_REQUEST, CALLBACK)
+    account, claims = await self._identify(context, started["prv"], token, started["non"], CALLBACK)
+    session = str(uuid.uuid4()).upper()
+    refresh_token, refresh_hash = self._new_refresh(session)
+    await self._open_session(session, account, claims, CHANNEL, start["fpr"], refresh_hash, SESSION_SECONDS)
+    logger.info("Browser session opened (%s)", started["prv"])
+    return SignInPage(client=None, host=None, options=[], redirect="/", refresh_token=refresh_token)
 
   async def token(self, context: SecurityContext, grant_type: str | None, code: str | None, code_verifier: str | None, redirect_uri: str | None, client_id: str | None, refresh_token: str | None, resource: str | None) -> AccessToken:
     auth = self._auth_context()
@@ -714,12 +792,47 @@ class AuthExecutionModule(BaseModule):
           return entry
     return None
 
+  def _started(self, state: str | None, label: str) -> dict | None:
+    # The sign-in a state carries when it was signed under that label, else None.
+    try:
+      return jwt.decode(state or "", self._key(label), algorithms=[BEARER_ALGORITHM], options={"require_exp": True, "require_iat": True})
+    except Exception:
+      return None
+
+  def _start(self, sign_in_token: str | None) -> dict | None:
+    # The start a browser holds when its token verifies, unexpired, with a
+    # device key and a secret; else None.
+    start = self._started(sign_in_token, "session-start")
+    if start is None or not isinstance(start.get("fpr"), str) or not isinstance(start.get("sec"), str):
+      return None
+    return start
+
+  def _binding(self, secret: str) -> str:
+    # What a browser's state carries of its start: the secret's hash, never the secret.
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+  def _on_oauth(self, context: SecurityContext) -> bool:
+    # The channel is the context's, minted by the gateway; never anything the caller sent.
+    return context.ref_channel_enum_guid == deterministic_guid(self._namespace, "primitives_enums", "security_channel.%s" % OAUTH_CHANNEL)
+
+  async def _exchanged(self, context: SecurityContext, code: str | None, error: str | None, started: dict) -> str:
+    # The provider's answer to a sign-in the server started: its code traded
+    # for its token, not yet proved.
+    name = started["prv"]
+    if code is None:
+      logger.warning("%s sent a sign-in back without a code: %r", name, (error or "")[:64])
+      await self._refuse(context, IDENTITY, NO_IDENTITY, CALLBACK)
+    token = await self._guarded(name, lambda: self._providers[name].exchange(code))
+    if token is None:
+      await self._refuse(context, IDENTITY, NO_IDENTITY, CALLBACK)
+    return token
+
   def _sent_back(self, started: dict, answer: dict) -> SignInPage:
     # The browser returns to the client with the answer, its own state and the issuer (RFC 9207).
     values = {**answer, "iss": self._issuer}
     if started["ste"] is not None:
       values["state"] = started["ste"]
-    return SignInPage(client=None, host=None, options=[], redirect="%s%s%s" % (started["uri"], "&" if "?" in started["uri"] else "?", urlencode(values)))
+    return SignInPage(client=None, host=None, options=[], redirect="%s%s%s" % (started["uri"], "&" if "?" in started["uri"] else "?", urlencode(values)), refresh_token=None)
 
   async def _require_text(self, context: SecurityContext, subject: str, limit: int, *values: str | None) -> None:
     for value in values:
