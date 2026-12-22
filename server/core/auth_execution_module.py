@@ -14,7 +14,7 @@ from fastapi import FastAPI
 from jose import jwt
 from pydantic import BaseModel
 
-from server.kernel import AccessDenied, BaseModule, SecurityContext, ServiceUnavailable, kernel_context
+from server.kernel import AccessDenied, BaseModule, InputRefused, SecurityContext, ServiceUnavailable, kernel_context
 from server.kernel.database_operations_module import DatabaseOperationsModule, DBRequest
 from server.kernel.environment_variables_module import EnvironmentVariablesModule
 from server.kernel.kernel_configuration_module import KernelConfigurationModule
@@ -145,7 +145,8 @@ class CredentialRefused(Exception):
 # sign_in_options. Both browser steps run only under a context on channel
 # OAUTH, which the OAuth gateway mints and no caller can name; elsewhere
 # (POST /rpc) they are refused (AUTHORIZATION, NO_GRANT) before anything is
-# done. Nothing is kept until the account is known.
+# done; sign_in_options refuses the channel before it looks at its input.
+# Nothing is kept until the account is known.
 #   sign_in_options answers a start token (key label session-start: the
 #   device key and a random secret), which the gateway keeps in a cookie the
 #   page cannot read; a start token the browser already holds for the same
@@ -244,6 +245,8 @@ UNSUPPORTED_GRANT_TYPE = "UNSUPPORTED_GRANT_TYPE"
 # What an OAuth client may send in one value; what it was handed may be longer.
 CLIENT_TEXT_LENGTH = 1024
 HANDED_TEXT_LENGTH = 4096
+FINGERPRINT_LENGTH = 128
+SIGN_IN_TOKEN_LENGTH = 4096
 CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")
 LOOPBACKS = ("http://127.0.0.1", "http://[::1]")
 BEARER_ALGORITHM = "HS256"
@@ -270,6 +273,12 @@ class _ProviderState:
   keys: dict = field(default_factory=dict)
   loaded_at: float = 0.0
   loading: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+def require_token(value: str, limit: int, name: str) -> None:
+  """A token is ASCII with no space or control character. Raises InputRefused."""
+  if not isinstance(value, str) or not value or len(value) > limit or not value.isascii() or not value.isprintable() or " " in value:
+    raise InputRefused("%s is not a token" % name)
 
 
 class AuthExecutionModule(BaseModule):
@@ -387,6 +396,9 @@ class AuthExecutionModule(BaseModule):
     # has expired or names another device key is no error: a new secret.
     if not self._on_oauth(context):
       await self._refuse(context, AUTHORIZATION, NO_GRANT, SIGN_IN_OPTIONS)
+    require_token(fingerprint, FINGERPRINT_LENGTH, "fingerprint")
+    if sign_in_token is not None:
+      require_token(sign_in_token, SIGN_IN_TOKEN_LENGTH, "sign_in_token")
     held = self._start(sign_in_token)
     secret = held["sec"] if held is not None and held["fpr"] == fingerprint else secrets.token_urlsafe(32)
     now = int(time.time())

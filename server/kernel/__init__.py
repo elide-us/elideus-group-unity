@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # Database schema version this kernel is built for. Setup mode compares it
 # with the database_version configuration row; the installer and migration
 # scripts are generated from it.
-DATABASE_VERSION = "0.3.6"
+DATABASE_VERSION = "0.3.7"
 
 # The code a host ends its process with when its registry row says
 # RELOADING, for the host runtime to restart it on: neither 0 (setup mode's
@@ -301,6 +301,16 @@ class InputRefused(Exception):
   def __init__(self, detail: str):
     super().__init__(detail)
     self.detail = detail
+
+
+# ----------------------------------------------------------------------------
+# DatabaseVersionMismatch: the database is at another schema version, older or
+# newer, than the one this kernel is built for. The lifespan answers it with
+# the setup-required page; its message is for the log only.
+# ----------------------------------------------------------------------------
+
+class DatabaseVersionMismatch(RuntimeError):
+  pass
 
 
 # ----------------------------------------------------------------------------
