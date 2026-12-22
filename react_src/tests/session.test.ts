@@ -160,32 +160,48 @@ test('rpc sends the bearer once held', async () => {
   });
 });
 
-test('rpc refreshes once and retries once on a 401 while a session is remembered', async () => {
-  const session = await load();
-  session.rememberSignIn();
-  const fetcher = answers(
-    [401, { error: 'NO_IDENTITY' }],
-    [200, { bearer: 'new-bearer', expires_in: 900 }],
-    [401, { error: 'NO_IDENTITY' }],
-  );
-  const response = await session.rpc('urn:x:y:z:1', { a: 1 });
-  expect(response.status).toBe(401);
-  expect(fetcher).toHaveBeenCalledTimes(3);
-  expect(fetcher.mock.calls.map((call) => call[0])).toEqual(['/rpc', '/oauth/session/refresh', '/rpc']);
-  expect(fetcher.mock.calls[2][1]?.headers).toEqual({
-    'Content-Type': 'application/json',
-    Authorization: 'Bearer new-bearer',
-  });
+test('rpc resends once after a refresh when its bearer is refused', async () => {
+  for (const error of ['REVOKED', 'NO_IDENTITY']) {
+    const session = await load();
+    answers([200, { bearer: 'the-bearer', expires_in: 900 }]);
+    await session.refresh();
+    const fetcher = answers([401, { error }], [200, { bearer: 'new-bearer', expires_in: 900 }], [401, { error }]);
+    const response = await session.rpc('urn:x:y:z:1', { a: 1 });
+    expect(response.status).toBe(401);
+    expect(fetcher.mock.calls.map((call) => call[0])).toEqual(['/rpc', '/oauth/session/refresh', '/rpc']);
+    expect(fetcher.mock.calls[2][1]?.headers).toEqual({
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer new-bearer',
+    });
+    vi.resetModules();
+  }
 });
 
-test('rpc makes no refresh call on a 401 when the flag is unset', async () => {
+test('a refused refresh leaves the first answer, unread', async () => {
   const session = await load();
-  const fetcher = answers([401, { error: 'NO_IDENTITY' }]);
+  answers([200, { bearer: 'the-bearer', expires_in: 900 }]);
+  await session.refresh();
+  const fetcher = answers([401, { error: 'REVOKED' }], [401, { error: 'REVOKED' }]);
   const response = await session.rpc('urn:x:y:z:1', {});
-  expect(response.status).toBe(401);
-  expect(fetcher).toHaveBeenCalledExactlyOnceWith('/rpc', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: '{"urn":"urn:x:y:z:1","params":{}}',
-  });
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  await expect(response.json()).resolves.toEqual({ error: 'REVOKED' });
+});
+
+test.each([
+  ['a status other than 401', true, 'urn:x:y:z:1', 403, 'REVOKED'],
+  ['another reason', true, 'urn:x:y:z:1', 401, 'NO_GRANT'],
+  ['no bearer', false, 'urn:x:y:z:1', 401, 'NO_IDENTITY'],
+  ['the auth domain', true, 'urn:auth:y:z:1', 401, 'REVOKED'],
+])('rpc never resends for %s', async (_, held, urn, status, error) => {
+  const session = await load();
+  session.rememberSignIn();
+  if (held) {
+    answers([200, { bearer: 'the-bearer', expires_in: 900 }]);
+    await session.refresh();
+  }
+  const fetcher = answers([status, { error }]);
+  const response = await session.rpc(urn, {});
+  expect(response.status).toBe(status);
+  expect(fetcher).toHaveBeenCalledOnce();
+  await expect(response.json()).resolves.toEqual({ error });
 });

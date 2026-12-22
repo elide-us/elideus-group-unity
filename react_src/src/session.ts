@@ -16,8 +16,10 @@
 //   signOut(): POST /oauth/session/sign-out. A 200, or a refusal (a 4xx: no session is left to
 //     revoke), forgets the session; anything else throws and keeps it, so the page still offers
 //     Sign out.
-//   rpc(urn, params) -> Response: POST /rpc with the bearer when one is held; a 401 while a
-//     session is remembered refreshes once and retries once.
+//   rpc(urn, params) -> Response: POST /rpc with the bearer when one is held. Resent once, after
+//     one successful refresh, only when a call outside the auth domain carried a bearer and was
+//     answered 401 with REVOKED or NO_IDENTITY. No other failure is resent. The answer's body is
+//     unread.
 //   signedIn() / watchSession(listener): whether a bearer is held, for useSyncExternalStore.
 //
 // The refresh token never reaches this code: it lives in an HttpOnly cookie. The bearer lives
@@ -166,9 +168,27 @@ function rpcPost(urn: string, params: object): Promise<Response> {
   return fetch('/rpc', { method: 'POST', headers, body: JSON.stringify({ urn, params }) });
 }
 
+// Whether a refusal says the bearer is no longer good. Reads a copy, so the caller's body is unread.
+async function bearerRefused(response: Response): Promise<boolean> {
+  if (response.status !== 401) {
+    return false;
+  }
+  const body: unknown = await response
+    .clone()
+    .json()
+    .catch(() => null);
+  return (
+    typeof body === 'object' &&
+    body !== null &&
+    'error' in body &&
+    (body.error === 'REVOKED' || body.error === 'NO_IDENTITY')
+  );
+}
+
 export async function rpc(urn: string, params: object): Promise<Response> {
+  const resendable = bearer !== null && !urn.startsWith('urn:auth:');
   const response = await rpcPost(urn, params);
-  if (response.status === 401 && remembered() && (await refresh())) {
+  if (resendable && (await bearerRefused(response)) && (await refresh())) {
     return rpcPost(urn, params);
   }
   return response;

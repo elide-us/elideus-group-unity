@@ -2,7 +2,7 @@ import logging, uuid
 
 from fastapi import FastAPI
 
-from . import BaseModule, DATABASE_VERSION, SecurityContext, kernel_context
+from . import BaseModule, DATABASE_VERSION, DatabaseVersionMismatch, SecurityContext, kernel_context
 from .database_operations_module import DatabaseOperationsModule, DBRequest
 from .environment_variables_module import EnvironmentVariablesModule
 
@@ -25,7 +25,9 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # recaches the whole table.
 #
 # The kernel refuses to run against a database at another schema version:
-# startup compares the cached database_version row with DATABASE_VERSION.
+# startup compares the cached database_version row with DATABASE_VERSION. An
+# older or newer database raises DatabaseVersionMismatch; a version that cannot
+# be read raises a plain RuntimeError.
 #
 # -- Contract ----------------------------------------------------------------
 #   get(key: str) -> str | None                          [sync, cache-only]
@@ -87,7 +89,9 @@ class KernelConfigurationModule(BaseModule):
       # Either no row, or the read operation itself is not in this database
       # (an older schema than the kernel's has no such row).
       message = "database_version could not be read through %s; this database is not initialised or predates kernel %s" % ("db:service:system:configuration_read_all:1", DATABASE_VERSION)
-    elif tuple(int(p) for p in database_version.split('.')) < tuple(int(p) for p in DATABASE_VERSION.split('.')):
+      logger.error(message)
+      raise RuntimeError(message)
+    if tuple(int(p) for p in database_version.split('.')) < tuple(int(p) for p in DATABASE_VERSION.split('.')):
       if setup_enabled:
         logger.info("HERE IS WHERE WE WOULD MIGRATE THE DATABASE TO THE NEW SCHEMA (%s -> %s)", database_version, DATABASE_VERSION)
         # This becomes a reboot action once the migration has run. Until the
@@ -97,7 +101,7 @@ class KernelConfigurationModule(BaseModule):
     else:
       message = "database version %s is newer than the kernel %s; apply this version of container: %s" % (database_version, DATABASE_VERSION, database_version)
     logger.error(message)
-    raise RuntimeError(message)
+    raise DatabaseVersionMismatch(message)
 
   async def on_seal(self):
     pass
