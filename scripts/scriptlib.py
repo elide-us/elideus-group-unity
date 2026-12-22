@@ -8,6 +8,7 @@ from server.kernel import DATABASE_VERSION
 from server.kernel.database_execution_module import GraphRows, Reflection, package_order, read_sources
 from server.kernel.database_execution_providers import EngineQueries, EngineStructure
 from server.kernel.database_execution_providers.mssql_transaction_provider import MssqlTransactionProvider
+from server.core.rpc_execution_module import render_bindings
 
 import dotenv
 
@@ -1365,6 +1366,28 @@ async def make_requirements(conn) -> None:
     print('  %-40s %d' % ('libraries', len(libs)))
     print('  %-40s %d' % ('hashed', sum(1 for lib in libs if lib['key_guid'] in hashed)))
   print('  total: %d libraries, %d hashes' % (len(libraries), len(hashes)))
+
+
+async def make_bindings(conn, roots: list[str]) -> None:
+  """Write react_src/src/rpc/bindings.ts, and a copy in the release folder,
+  for the named urn functions: the server's own renderer over the rows the RPC
+  registry loads, read through the queries the database holds for them."""
+  names = ('db:contracts:urn:function_read_all:1', 'db:contracts:modules:model_field_read_all:1', 'db:contracts:modules:model_read_all:1')
+  rows = await _query_json(conn, 'SELECT [do].[pub_op], [do].[pub_query_mssql] FROM %s AS [do] FOR JSON PATH' % _kt('db_operations'))
+  texts = {r['pub_op']: r.get('pub_query_mssql') for r in rows}
+  missing = sorted(op for op in names if not texts.get(op))
+  if missing:
+    raise RuntimeError('db_operations: no query text for %s; apply the migration first' % ', '.join(missing))
+  functions, fields, models = [await _query_json(conn, texts[op]) for op in names]
+  text = render_bindings(roots, functions, fields, models)
+  root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+  for path in (os.path.join(root, 'react_src', 'src', 'rpc', 'bindings.ts'), os.path.join(root, 'migrations', 'v%s' % DATABASE_VERSION, 'bindings.ts')):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
+      f.write(text)
+    print('Bindings written to %s' % path)
+  print('  %-40s %d' % ('functions', text.count('export async function ')))
+  print('  %-40s %d' % ('records', text.count('export interface ')))
 
 
 # =============================================================================
