@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from server.kernel import SecurityContext
 from . import BaseGatewayProvider, IoRequest, IoResponse, read_body
 from ..auth_operations_module import CredentialRefused
-from ..rpc_execution_module import RpcRequest, RpcResponse
+from ..rpc_operations_module import RpcRequest, RpcResponse, read_json
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
@@ -134,7 +134,8 @@ class RpcGatewayProvider(BaseGatewayProvider):
         logger.warning("POST /rpc refused (%s): %s", correlation_key, TOO_LARGE)
         return JSONResponse(status_code=413, content={"error": TOO_LARGE})
       try:
-        body = json.loads(raw)
+        # Strict: a member name given twice or a number that is not finite is not a request.
+        body = read_json(raw)
       except Exception:
         body = None
       urn = body.get("urn") if isinstance(body, dict) else None

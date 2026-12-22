@@ -3,7 +3,7 @@ import logging
 from fastapi import FastAPI
 
 from server.kernel import BaseModule, SecurityContext
-from .rpc_execution_module import RpcExecutionModule, RpcRequest, RpcResponse, RpcTool
+from .rpc_execution_module import RpcExecutionModule, RpcRequest, RpcResponse, RpcTool, read_json
 
 logger = logging.getLogger(__name__.split('.')[-1])
 

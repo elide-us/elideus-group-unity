@@ -1,7 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, expect, test, vi } from 'vitest';
 
-import { App, capitalise, readVersion } from '../src/App';
+import { App, capitalise } from '../src/App';
+import { public_public_version_1 } from '../src/rpc/bindings';
+import { RpcError } from '../src/rpc/transport';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -30,10 +32,10 @@ test('a provider member name is shown as the MCP sign-in page shows it', () => {
   expect(`Sign in with ${capitalise('MICROSOFT')}`).toBe('Sign in with Microsoft');
 });
 
-test('readVersion posts the version urn to /rpc and answers its element', async () => {
-  const answer = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ element: '0.3.4' })));
+test('the version binding posts its urn to /rpc and answers the element', async () => {
+  const answer = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ element: '0.3.6' })));
   vi.stubGlobal('fetch', answer);
-  await expect(readVersion()).resolves.toBe('0.3.4');
+  await expect(public_public_version_1()).resolves.toBe('0.3.6');
   expect(answer).toHaveBeenCalledExactlyOnceWith('/rpc', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -41,15 +43,14 @@ test('readVersion posts the version urn to /rpc and answers its element', async 
   });
 });
 
-test('readVersion refuses a refusal and an answer without an element', async () => {
+test('a refusal is an RpcError with the status, the reason and the detail', async () => {
   vi.stubGlobal(
     'fetch',
-    vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ error: 'NO_GRANT' }), { status: 403 })),
+    vi.fn<typeof fetch>(
+      async () => new Response(JSON.stringify({ error: 'MALFORMED_OP', detail: 'x is missing' }), { status: 400 }),
+    ),
   );
-  await expect(readVersion()).rejects.toThrow('answered 403');
-  vi.stubGlobal(
-    'fetch',
-    vi.fn<typeof fetch>(async () => new Response('null')),
-  );
-  await expect(readVersion()).rejects.toThrow('answered no element');
+  const refused = await public_public_version_1().catch((error: unknown) => error);
+  expect(refused).toBeInstanceOf(RpcError);
+  expect(refused).toMatchObject({ status: 400, reason: 'MALFORMED_OP', detail: 'x is missing' });
 });
