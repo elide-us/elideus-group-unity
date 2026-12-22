@@ -4,11 +4,11 @@ import { Box, CardMedia, CssBaseline, Link, Typography } from '@mui/material';
 import { ThemeProvider } from '@mui/material/styles';
 
 import logo from './assets/elideus_group_green.png';
-import { refresh, remembered, rememberSignIn, rpc, signedIn, signInOptions, signOut, watchSession } from './session';
+import { public_public_version_1 } from './rpc/bindings';
+import { refresh, remembered, rememberSignIn, signedIn, signInOptions, signOut, watchSession } from './session';
 import type { SignInOption } from './session';
 import { ElideusTheme } from './theme';
 
-const VERSION_URN = 'urn:public:public:version:1';
 const REPOSITORY = 'https://github.com/elide-us/elideus-group';
 const CONTACT = 'contact@elideusgroup.com';
 const LINKS = [
@@ -19,19 +19,6 @@ const LINKS = [
   { label: 'Suno', href: 'https://suno.com/@elideus' },
   { label: 'Patreon', href: 'https://patreon.com/Elideus' },
 ];
-
-// The page's version call, written by hand until the bindings are generated.
-export async function readVersion(): Promise<string> {
-  const response = await rpc(VERSION_URN, {});
-  if (!response.ok) {
-    throw new Error(`${VERSION_URN} answered ${response.status}`);
-  }
-  const body: unknown = await response.json();
-  if (typeof body !== 'object' || body === null || !('element' in body) || typeof body.element !== 'string') {
-    throw new Error(`${VERSION_URN} answered no element`);
-  }
-  return body.element;
-}
 
 // Providers arrive as their member names (MICROSOFT); shown as the MCP sign-in page shows them.
 export function capitalise(name: string): string {
@@ -100,7 +87,7 @@ export function App() {
 
   useEffect(() => {
     let current = true;
-    readVersion().then(
+    public_public_version_1().then(
       (element) => {
         if (current) {
           setVersion(`v${element}`);
