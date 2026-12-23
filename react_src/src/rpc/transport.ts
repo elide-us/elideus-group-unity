@@ -2,8 +2,8 @@
 //
 // Contract:
 //   call(urn, params) -> the answer's element, its elements, or undefined when the function
-//     answers nothing. POST /rpc through the session (the bearer when one is held, and its
-//     one refresh). No validation here: the server answers only what the function declares.
+//     answers nothing. POST /rpc through the session (the bearer when one is held, and one
+//     resend after a refresh when the server refuses that bearer). No validation here: the server answers only what the function declares.
 //   RpcError: a refusal or a failure, with the HTTP status and the server's reason and detail.
 
 import { rpc } from '../session';

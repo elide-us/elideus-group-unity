@@ -33,8 +33,8 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # the client's guild list to DiscordOperationsModule (Aaron 2026-11-03).
 # Security is not a provider and is not here.
 #
-# Four channels are built: Discord (outbound, and the guild registry), RPC,
-# OAuth and MCP (inbound). Every other provider is a stub; a dispatch to a
+# Five channels are built: Discord (outbound, and the guild registry), RPC,
+# OAuth, MCP and Client (inbound). Every other provider is a stub; a dispatch to a
 # stub raises from the base handle(), a send to one raises here: never a
 # silent no-op.
 #
@@ -60,7 +60,10 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # speaks for no account, and its channel is that context's, never anything a
 # request says. The MCP channel is constructed as the RPC channel is, with a
 # resolver that accepts an MCP access token alone and builds the context on
-# channel MCP.
+# channel MCP. The Client channel hands the browser application to every
+# address nothing else declares: it dispatches nothing, and is constructed
+# with the first segments of the other declared addresses, under which it
+# answers 404. They are taken from the address rows, never listed here.
 #
 # The server's addresses are the gateway's: each is a row of etg.http_routes
 # naming the module that owns it and the function that answers, and the row
@@ -89,7 +92,8 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #   startup()    construct the providers with their configuration and the
 #                bot token (the RPC provider with the dispatch callable, the
 #                session getter and the denial writer; the OAuth provider
-#                with the OAuth context's getter), set the Discord guild
+#                with the OAuth context's getter; the Client provider with
+#                the reserved first segments), set the Discord guild
 #                callbacks, bind the addresses, and start the workers (the
 #                Discord one waits for the seal); no Discord connection
 #   on_seal()    mint the anonymous RPC session and the OAuth context;
@@ -139,6 +143,7 @@ DISCORD = "discord"
 RPC = "rpc"
 OAUTH = "oauth"
 MCP = "mcp"
+CLIENT = "client"
 # The session the RPC channel dispatches under: the anonymous account, by formula.
 ANONYMOUS = "anonymous"
 SESSION_CHANNEL = "RPC"
@@ -213,6 +218,7 @@ class GatewayExecutionModule(BaseModule):
     body_limit = int(configuration.get(BODY_LIMIT_KEY))
     providers = discover_classes(f"{__package__}.gateway_execution_providers", "_provider")
     workers = discover_classes(f"{__package__}.gateway_execution_providers", "_worker")
+    addresses = await self._read_addresses()
     for stem, provider in providers.items():
       if not stem.endswith(CHANNEL_SUFFIX):
         raise ImportError("gateway provider '%s' is not named <channel>%s" % (stem, CHANNEL_SUFFIX))
@@ -243,18 +249,22 @@ class GatewayExecutionModule(BaseModule):
           env.get("OAUTH_ISSUER"),
           self._address,
         )
+      elif channel == CLIENT:
+        segments = {row.pub_path.lstrip("/").split("/")[0] for row in addresses if row.pub_module != provider.__name__}
+        # '/' has no first segment: it reserves nothing.
+        self._providers[channel] = provider(segments - {""})
       else:
         self._providers[channel] = provider()
     self._queue = asyncio.Queue()
     logger.info("Gateway channels: %s", ", ".join(sorted(self._providers)))
-    await self._bind_addresses()
+    self._bind_addresses(addresses)
     self._worker = workers[WORKER](self, int(configuration.get(SEND_INTERVAL_KEY)))
     await self._worker.start()
     self._mcp_worker = workers[MCP_WORKER](self._providers[MCP].sessions)
     await self._mcp_worker.start()
     self.raise_ready()
 
-  async def _bind_addresses(self) -> None:
+  async def _read_addresses(self) -> list[RouteRow]:
     raw = await self._database.query(DBRequest("db:contracts:http:route_read_all:1", {}, self._kernel))
     try:
       rows = [RouteRow.model_validate(row) for row in ([] if raw is None else raw if isinstance(raw, list) else [raw])]
@@ -263,6 +273,9 @@ class GatewayExecutionModule(BaseModule):
     rows = [row for row in rows if row.pub_mode == ROUTE_MODE]
     if not rows:
       raise RuntimeError("db:contracts:http:route_read_all:1 returned no %s rows: the server's addresses cannot be bound" % ROUTE_MODE)
+    return rows
+
+  def _bind_addresses(self, rows: list[RouteRow]) -> None:
     owners = {type(provider).__name__: provider for provider in self._providers.values()}
     claimed: set[tuple[str, str]] = set()
     bound = 0

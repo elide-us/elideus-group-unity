@@ -4,7 +4,7 @@ import re
 from fastapi import FastAPI
 
 from server.kernel import BaseModule, InputRefused, SecurityContext
-from .auth_execution_module import AccessToken, AuthExecutionModule, AuthorizationServer, CredentialRefused, ProtectedResource, SessionTokens, SignInPage, SignInStart, NO_IDENTITY, SESSION_SECONDS
+from .auth_execution_module import AccessToken, AuthExecutionModule, AuthorizationServer, CredentialRefused, ProtectedResource, SessionTokens, SignInPage, SignInStart, FINGERPRINT_LENGTH, NO_IDENTITY, SESSION_SECONDS, require_token
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
@@ -21,7 +21,8 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # (channel OAUTH), which the executor checks. resolve_bearer and
 # resolve_access_token are the gateway's, never a URN. SESSION_SECONDS is
 # passed on for the gateway's session cookie, which lives as long as the
-# session. Every input is whitelisted here before the executor is reached; a
+# session. Every input is whitelisted here before the executor is reached,
+# but for sign_in_options, whose executor refuses the channel first; a
 # value of the wrong shape is refused with InputRefused (RPC answers
 # INVALID_INPUT, 400, with the detail: the field and the fault, never the
 # value), never trimmed or cut. A refusal of the caller (a token that does
@@ -66,11 +67,9 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # ----------------------------------------------------------------------------
 
 PROVIDER_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
-FINGERPRINT_LENGTH = 128
 TOKEN_LENGTH = 16384
 REFRESH_TOKEN_LENGTH = 256
 BEARER_LENGTH = 4096
-SIGN_IN_TOKEN_LENGTH = 4096
 
 __all__ = ["AccessToken", "AuthOperationsModule", "AuthorizationServer", "CredentialRefused", "ProtectedResource", "SESSION_SECONDS", "SessionTokens", "SignInPage", "SignInStart"]
 
@@ -86,25 +85,22 @@ class AuthOperationsModule(BaseModule):
     self.raise_ready()
 
   async def sign_in_options(self, context: SecurityContext, fingerprint: str, sign_in_token: str | None) -> SignInStart:
-    self._fingerprint(fingerprint)
-    if sign_in_token is not None:
-      self._opaque(sign_in_token, SIGN_IN_TOKEN_LENGTH, "sign_in_token")
     return await self._execution.sign_in_options(context, fingerprint, sign_in_token)
 
   async def sign_in(self, context: SecurityContext, provider: str, token: str, fingerprint: str) -> SessionTokens:
     if not isinstance(provider, str) or PROVIDER_NAME.fullmatch(provider) is None:
       raise InputRefused("provider is not an identity_provider member name")
-    self._opaque(token, TOKEN_LENGTH, "token")
+    require_token(token, TOKEN_LENGTH, "token")
     self._fingerprint(fingerprint)
     return await self._execution.sign_in(context, provider, token, fingerprint)
 
   async def refresh(self, context: SecurityContext, refresh_token: str, fingerprint: str) -> SessionTokens:
-    self._opaque(refresh_token, REFRESH_TOKEN_LENGTH, "refresh_token")
+    require_token(refresh_token, REFRESH_TOKEN_LENGTH, "refresh_token")
     self._fingerprint(fingerprint)
     return await self._execution.refresh(context, refresh_token, fingerprint)
 
   async def sign_out(self, context: SecurityContext, refresh_token: str, fingerprint: str) -> None:
-    self._opaque(refresh_token, REFRESH_TOKEN_LENGTH, "refresh_token")
+    require_token(refresh_token, REFRESH_TOKEN_LENGTH, "refresh_token")
     self._fingerprint(fingerprint)
     await self._execution.sign_out(context, refresh_token, fingerprint)
 
@@ -135,13 +131,8 @@ class AuthOperationsModule(BaseModule):
     if not isinstance(value, str) or not value or len(value) > BEARER_LENGTH or not value.isascii():
       raise CredentialRefused(NO_IDENTITY)
 
-  def _opaque(self, value: str, limit: int, name: str) -> None:
-    # A token is ASCII with no space or control character.
-    if not isinstance(value, str) or not value or len(value) > limit or not value.isascii() or not value.isprintable() or " " in value:
-      raise InputRefused("%s is not a token" % name)
-
   def _fingerprint(self, value: str) -> None:
-    self._opaque(value, FINGERPRINT_LENGTH, "fingerprint")
+    require_token(value, FINGERPRINT_LENGTH, "fingerprint")
 
   async def on_seal(self):
     pass
