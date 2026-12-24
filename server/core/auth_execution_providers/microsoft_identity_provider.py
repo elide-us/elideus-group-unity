@@ -155,8 +155,8 @@ class MicrosoftIdentityProvider(BaseIdentityProvider):
       status = response.status
     document = document if isinstance(document, dict) else {}
     if status != 200:
-      # Microsoft's error name and numbers only: a wrong secret or redirect shows here.
-      logger.error("Microsoft refused the code exchange (%d): %s %s", status, document.get("error"), document.get("error_codes"))
+      # A provider's error document can echo the request.
+      logger.error("Microsoft refused the code exchange (%d)", status)
       if document.get("error") == "invalid_grant":
         return None
       raise RuntimeError("Microsoft token exchange answered %d" % status)

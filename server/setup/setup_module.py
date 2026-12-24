@@ -1,9 +1,15 @@
-import asyncio, glob, gzip, hmac, html, json, logging, os, re, secrets, uuid
+import asyncio, glob, gzip, hmac, json, logging, os, re, secrets, time, uuid
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from urllib.parse import parse_qsl
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from pydantic import BaseModel
 
 from server.core.auth_execution_providers.microsoft_identity_provider import MicrosoftIdentityProvider
+from server.core.auth_execution_providers import IdentityClaims
+from server.core.gateway_execution_providers import read_body
 from server.helpers import deterministic_guid, discover_classes
 from server.kernel import BaseModule, DATABASE_VERSION, SecurityContext, kernel_context
 from server.kernel.database_execution_module import GraphRows, package_order
@@ -11,32 +17,11 @@ from server.kernel.database_execution_providers import BaseDatabaseManagementWor
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
-# ----------------------------------------------------------------------------
-# SetupModule
-# ----------------------------------------------------------------------------
-# Runs instead of the application while SETUP_ENABLED=1: the lifespan opens
-# it, no module is loaded and nothing seals. There may be no database to read,
-# so it stands on no other module and takes what it needs from migrations/ in
-# the image: the installer, the version scripts, the package files, and the
-# query texts in kernel.json.gz and core.json.gz, the packages they come from.
-#
-# The page is the whole site in setup mode. The database step starts with the
-# server; each of the others waits for its button:
-#   1. Database       blank: the installer. Older: the version scripts, in order.
-#   2. Packages       every package file that is not sealed (see _install_packages)
-#   3. Administrator  none yet: the first sign-in becomes it (see _claim_admin)
-#
-# The administrator's sign-in is the person's, in their browser: the page's
-# button goes to Microsoft, and Microsoft sends the browser back here with a
-# code. What is written is what the REPL's init admin writes. The page is open
-# to anyone while the flag is on, so nothing is written once an administrator
-# exists.
-#
-# A utility beside the application, not part of it: its three addresses are
-# bound here by hand, and etg.http_routes describes them as SETUP rows (Aaron
-# 2026-12-17). In live mode it is loaded and listed like any module, and idle.
-# ----------------------------------------------------------------------------
-
+# Setup replaces the application. With no live RPC, Gateway, or Workflow,
+# the release supplies the operations and the management worker runs the
+# scripts. Only a verified blank catalogue can start the installer. Only
+# its unconsumed flag can authorize the bundled bootstrap before login.
+NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'none'"}
 MIGRATIONS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "migrations")
 VERSION_SCRIPT = re.compile(r"v(\d+\.\d+\.\d+)([a-z]?)_\w+\.sql")
 ADMINISTRATOR_ROLE = "ROLE_GLOBAL_ADMIN"
@@ -69,25 +54,55 @@ def _version(text: str) -> tuple[int, ...]:
   return tuple(int(part) for part in re.findall(r"\d+", text))
 
 
+class StepInput(BaseModel):
+  step: int
+  proof: str
+
+
+class CodeStateErrorInput(BaseModel):
+  code: str | None = None
+  state: str | None = None
+  error: str | None = None
+
+
+@dataclass
+class _Browser:
+  expires: float
+  run: str = field(default_factory=lambda: str(uuid.uuid4()).upper())
+  actor: str | None = None
+  action: tuple[int, str, str] | None = None
+  challenge: tuple[int, str, str, str] | None = None
+  failed: bool = False
+
+
+@dataclass
+class _Progress:
+  run: str
+  context: SecurityContext
+  actor: str = "anonymous"
+  source: str = "unknown"
+  package: str = "-"
+  operation: str = "inspect"
+  last: str = "none"
+  merges: int = 0
+
+
 class SetupModule(BaseModule):
   def __init__(self, app: FastAPI):
     super().__init__(app)
-    self._steps = (("Prepare the database", self._prepare_database), ("Install the packages", self._install_packages), ("Initialize the administrator", self._initialize_admin))
-    self._results: list[str] = []
-    self._failed = False
     self._task: asyncio.Task | None = None
     self._provider: BaseDatabaseTransactionProvider | None = None
     self._management: ComposedDatabaseManagementProvider | None = None
     self._worker: BaseDatabaseManagementWorker | None = None
-    self._context: SecurityContext | None = None
     self._namespace: uuid.UUID | None = None
     self._folder: str | None = None
     self._installer: str | None = None
     self._queries: dict[str, str] = {}
+    self._files: dict[str, dict] = {}
     self._identity: MicrosoftIdentityProvider | None = None
-    # The administrator step found none and waits for a sign-in; the state and nonce of the one it sent out.
-    self._offer = False
-    self._sign_in: tuple[str, str] | None = None
+    self._browsers: dict[str, _Browser] = {}
+    # Background work inherits only the initiating request's context.
+    self._progress: ContextVar[_Progress] = ContextVar("setup_progress")
 
   async def startup(self):
     self.raise_ready()
@@ -101,103 +116,411 @@ class SetupModule(BaseModule):
   async def shutdown(self):
     pass
 
-  # -- Setup mode ------------------------------------------------------------
-
   async def open(self) -> None:
     self.app.router.routes.clear()
     self.app.add_api_route("/", self.read_page, methods=["GET"], name="setup_page")
     self.app.add_api_route("/", self.run_step, methods=["POST"], name="setup_step")
-    # Where Microsoft sends the browser back: the path of ENTRA_AUTH_REDIRECT.
     self.app.add_api_route("/oauth/callback/microsoft", self.complete_sign_in, methods=["GET"], name="setup_sign_in")
-    logger.info("Setup mode: no module is loaded and nothing seals; the site is the setup page")
-    self._task = asyncio.create_task(self._run(*self._steps[0]))
+    try:
+      await self._connect()
+    except Exception as error:
+      logger.error("Setup startup refused runner=Service target=%s error=%s inspect=connection_and_release",
+                   DATABASE_VERSION, type(error).__name__)
+      return
+    self._begin(None)
+    try:
+      state, version = await self._inspect()
+      self._event("startup", installation=state)
+      if state == "blank":
+        self._task = asyncio.create_task(self._run(None, 0, state, version))
+    except Exception as error:
+      # Never start an installer in response to a missing or failed read.
+      self._event("failed", error=type(error).__name__, inspect="installation_state", outcome="no_writes")
 
   async def close(self) -> None:
+    if self._task is not None:
+      await self._task
+    self._browsers.clear()
     if self._identity is not None:
       await self._identity.disconnect()
     if self._provider is not None:
       await self._provider.disconnect()
 
-  async def read_page(self) -> Response:
-    lines = ["<p>%s</p>" % html.escape(result) for result in self._results]
-    running, step = not self._task.done(), len(self._results)
-    if running:
-      lines.append("<p>%s: running</p>" % self._steps[step][0])
-    elif step < len(self._steps):
-      if self._failed:
-        lines.append("<p>That step failed. The log has the reason.</p>")
-      if self._offer:
-        lines.append("<p>There is no administrator. The first sign-in becomes it.</p>")
-        lines.append('<form method="post" action="/?step=%d"><button>Sign in with Microsoft</button></form>' % step)
-        lines += ["<p><button disabled>%s: coming soon</button></p>" % name for name in COMING_SOON]
-      else:
-        lines.append('<form method="post" action="/?step=%d"><button>%s</button></form>' % (step, self._steps[step][0]))
-    else:
-      lines.append("<p><strong>The server is updated. Set SETUP_ENABLED to 0 and restart.</strong></p>")
-    return HTMLResponse(DOCUMENT % ('<meta http-equiv="refresh" content="2">' if running else "", "\n".join(lines)))
+  def _begin(self, browser: _Browser | None) -> None:
+    service = kernel_context(self._namespace, "setup")
+    context = service.model_copy(update={
+      "key_guid": str(uuid.uuid4()).upper(),
+      "ref_channel_enum_guid": self._key("primitives_enums", "security_channel.SETUP"),
+    })
+    # Attribution survives a refused action. The actor is assigned to the
+    # execution context only after the current authorization check passes.
+    actor = browser.actor if browser and browser.actor else "anonymous"
+    self._progress.set(_Progress(browser.run if browser else context.key_guid, context, actor))
 
-  async def run_step(self, step: int) -> Response:
-    # Only the step the page is waiting on: a second press of the same button starts nothing.
-    if self._task.done() and step == len(self._results) < len(self._steps):
-      if self._offer:
-        # The step waits on the person: the press goes to Microsoft and comes back to complete_sign_in.
-        self._sign_in = (secrets.token_urlsafe(32), secrets.token_urlsafe(32))
-        return RedirectResponse(self._identity.sign_in_address(*self._sign_in), status_code=303)
-      self._task = asyncio.create_task(self._run(*self._steps[step]))
-    return RedirectResponse("/", status_code=303)
+  @property
+  def _context(self) -> SecurityContext:
+    return self._progress.get().context
 
-  async def complete_sign_in(self, code: str | None = None, state: str | None = None, error: str | None = None) -> Response:
-    # Anyone can call this address. Only the sign-in this page sent out is taken, and once;
-    # anything else leaves a pending one in place, so a stranger cannot cancel it.
-    pending = self._sign_in
-    if pending is None or not self._task.done() or not hmac.compare_digest((state or "").encode("utf-8"), pending[0].encode("utf-8")):
-      logger.warning("Setup: a sign-in came back that this page did not send out; ignored")
-    else:
-      self._sign_in = None
-      self._task = asyncio.create_task(self._run(self._steps[len(self._results)][0], lambda: self._claim_admin(code, error, pending[1])))
-    return RedirectResponse("/", status_code=303)
+  def _event(self, event: str, **details) -> None:
+    progress = self._progress.get()
+    logger.log(logging.WARNING if event in ("denied", "failed") else logging.INFO,
+               "Setup run=%s attempt=%s actor=%s runner=Service principal=%s channel=SETUP source=%s target=%s "
+               "package=%s operation=%s event=%s last_commit=%s merges=%d %s",
+               progress.run, progress.context.key_guid, progress.actor, progress.context.ref_principal_guid,
+               progress.source, DATABASE_VERSION, progress.package, progress.operation, event, progress.last,
+               progress.merges, " ".join("%s=%s" % item for item in details.items()))
 
-  async def _run(self, name: str, action) -> None:
-    logger.info("Setup: %s", name)
-    self._failed = False
+  def _browser(self, request: Request) -> tuple[str, _Browser | None]:
+    cookies = [v.strip() for h in request.headers.getlist("cookie") for piece in h.split(";")
+               for k, sep, v in [piece.partition("=")] if sep and k.strip() == "__Host-unity-setup"]
+    key = cookies[0] if len(cookies) == 1 else ""
+    browser = self._browsers.get(key)
+    if browser and browser.expires <= time.monotonic():
+      self._browsers.pop(key, None)
+      browser = None
+    self._begin(browser)
+    return key, browser
+
+  def _issue(self, response: Response, browser: _Browser) -> None:
+    # Bound outstanding sign-ins even on a public bootstrap page.
+    while len(self._browsers) >= 1024:
+      del self._browsers[next(iter(self._browsers))]
+    key = secrets.token_urlsafe(32)
+    self._browsers[key] = browser
+    response.set_cookie("__Host-unity-setup", key, max_age=max(1, int(browser.expires - time.monotonic())),
+                        secure=True, httponly=True, samesite="lax", path="/")
+
+  def _deny(self, reason: str, error: Exception | None = None) -> Response:
+    self._event("denied", reason=reason, error=type(error).__name__ if error else "-")
+    return Response(status_code=503 if error else 403, headers=NO_STORE)
+
+  async def _configuration(self) -> dict:
+    rows = await self._query("db:service:system:configuration_read_all:1", None)
+    if not isinstance(rows, list) or not rows:
+      raise ValueError("unreadable configuration")
+    result = {r["pub_key"]: r["pub_value"] for r in rows}
+    if len(result) != len(rows):
+      raise ValueError("ambiguous configuration")
+    return result
+
+  async def _inspect(self) -> tuple[str, str]:
+    # An empty JSON response is inconclusive. Only the release's count probe
+    # can attest to zero visible tables with database-wide metadata access.
+    p = self._progress.get()
+    p.operation = "catalogue"
+    if "db:contracts:db:physical_table_count:1" in self._queries:
+      count = await self._query("db:contracts:db:physical_table_count:1", None)
+      if not isinstance(count, dict) or type(count.get("pub_table_count")) is not int or count["pub_table_count"] < 0:
+        raise ValueError("unreadable catalogue")
+      if count["pub_table_count"] == 0:
+        self._require_release()
+        p.source = "blank"
+        return "blank", "blank"
+    elif not await self._tables("db:contracts:db:physical_table_list:1"):
+      # The first test check-in may carry only the previous exports.
+      raise ValueError("no blank installation proof")
+    p.operation = "configuration"
+    config = await self._configuration()
+    version = config["database_version"]
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version) or _version(version) > _version(DATABASE_VERSION):
+      raise ValueError("incompatible version")
+    p.source = version
+    markers = [k for k in config if k.strip().upper() == "TEMP_INIT_FLAG"]
+    if not markers:
+      return "initialized", version
+    self._require_release()
+    if markers != ["TEMP_INIT_FLAG"] or config["TEMP_INIT_FLAG"] != "1" or version != DATABASE_VERSION:
+      raise ValueError("invalid installation flag")
+    p.operation = "bootstrap_state"
+    state = await self._query("db:service:system:initialization_read:1", None)
+    if not isinstance(state, list) or len(state) != 2:
+      raise ValueError("incomplete installation state")
+    flags = {r["pub_key"]: r for r in state}
+    flag = flags["TEMP_INIT_FLAG"]
+    version_row = flags["database_version"]
+    if (flag["key_guid"].upper() != self._key("service_system_configuration", "TEMP_INIT_FLAG")
+        or flag["ref_package_guid"] is not None or flag["pub_value"] != "1" or flag["pub_can_initialize"] is not True
+        or version_row["key_guid"].upper() != self._key("service_system_configuration", "database_version")
+        or version_row["ref_package_guid"].upper() != self._key(MANIFEST_TABLE, "kernel")
+        or version_row["pub_value"] != version):
+      raise ValueError("inconsistent installation state")
+    manifest = await self._manifest()
+    if len(manifest) != len(self._files) or any(self._files[r["pub_name"]]["version"] != r["pub_version"] for r in manifest):
+      raise ValueError("release mismatch")
+    return "pending", version
+
+  def _require_release(self) -> None:
+    if (os.path.basename(self._folder) != "v" + DATABASE_VERSION or self._installer is None
+        or not {"core", "kernel", "setup"} <= self._files.keys()
+        or any(self._files[name]["version"] != DATABASE_VERSION for name in ("kernel", "core", "setup"))
+        or not all(self._queries.get(op) for op in ("db:system:accounts:administrator_claim:1",
+                                                   "db:contracts:db:physical_table_count:1",
+                                                   "db:service:system:initialization_read:1"))):
+      raise ValueError("release artifacts required")
+
+  async def _manifest(self) -> list:
+    manifest = await self._query("db:service:packages:manifest_read_all:1", None)
+    if not isinstance(manifest, list) or not manifest or len({r["pub_name"] for r in manifest}) != len(manifest):
+      raise ValueError("unreadable manifest")
+    for row in manifest:
+      if (row["key_guid"].upper() != self._key(MANIFEST_TABLE, row["pub_name"]) or type(row["pub_is_sealed"]) is not bool
+          or not re.fullmatch(r"\d+\.\d+\.\d+", row["pub_version"])):
+        raise ValueError("invalid manifest")
+    return manifest
+
+  async def _account(self, user: str, kind: str) -> bool:
+    row = await self._query("db:system:accounts:user_read:1", (user,))
+    return (isinstance(row, dict) and row["key_guid"].upper() == user and row["pub_is_enabled"] is True
+            and row["ref_kind_enum_guid"].upper() == self._key("primitives_enums", "account_kind." + kind))
+
+  async def _authorize(self, actor: str | None) -> bool:
+    if not actor:
+      return False
+    p = self._progress.get()
+    p.operation = "service_admin"
+    p.actor = actor
+    if not await self._account(actor, "INTERACTIVE") or not await self._account(self._context.ref_principal_guid, "SERVICE"):
+      return False
+    roles = await self._query("db:service:security:role_read_all:1", None)
+    memberships = await self._query("db:service:security:role_group_read_all:1", None)
+    active = await self._query("db:system:accounts:role_read_active:1", (actor,))
+    if not roles or not isinstance(memberships, list) or not active:
+      return False
+    catalogue = {r["pub_name"]: r["key_guid"].upper() for r in roles}
+    service_admin = catalogue.get("ROLE_SERVICE_ADMIN")
+    if len(catalogue) != len(roles) or service_admin != self._key("service_security_roles", "ROLE_SERVICE_ADMIN"):
+      return False
+    groups = {}
+    for row in memberships:
+      groups.setdefault(row["ref_group_guid"].upper(), set()).add(row["ref_member_guid"].upper())
+    effective = {r["ref_role_guid"].upper() for r in active}
+    if not effective.union(groups, *groups.values()) <= set(catalogue.values()):
+      return False
+    pending = list(effective)
+    while pending:
+      for member in groups.get(pending.pop(), ()):
+        if member not in effective:
+          effective.add(member)
+          pending.append(member)
+    if service_admin not in effective:
+      return False
+    p.context = p.context.model_copy(update={"ref_actor_guid": actor})
+    return True
+
+  async def _step(self, browser: _Browser, state: str, version: str) -> int:
+    if state == "blank":
+      return 0
+    if state == "initialized":
+      if not await self._authorize(browser.actor):
+        if browser.actor:
+          self._event("denied", reason="service_admin_required")
+        browser.actor = None
+        return -1
+      if version != DATABASE_VERSION:
+        return 0
+    manifest = await self._manifest()
+    sealed = {r["pub_name"] for r in manifest if r["pub_is_sealed"]}
+    if any(not r["pub_is_sealed"] and r["pub_name"] not in self._files for r in manifest):
+      raise ValueError("missing unsealed package")
+    if self._files["kernel"]["version"] == DATABASE_VERSION and any(
+        r["pub_name"] in self._files and self._files[r["pub_name"]]["version"] != r["pub_version"]
+        for r in manifest if r["pub_is_sealed"]):
+      raise ValueError("sealed package version mismatch")
+    if self._files.keys() - sealed:
+      self._require_release()
+      return 1
+    return 2 if state == "pending" else 3
+
+  def _busy(self) -> bool:
+    return self._task is not None and not self._task.done()
+
+  async def read_page(self, http_request: Request) -> Response:
+    if self._provider is None:
+      return Response(status_code=503, headers=NO_STORE)
+    _, browser = self._browser(http_request)
+    fresh = browser is None
     try:
-      result = await action()
-      # No result: the step waits on the person and is not done.
-      if result is None:
+      state, version = await self._inspect()
+      if fresh:
+        # A blank installer has no configuration yet. It grants no login.
+        seconds = 60 if state == "blank" else int((await self._configuration()).get("oauth_sign_in_seconds", 60))
+        if seconds <= 0:
+          raise ValueError("invalid lifetime")
+        browser = _Browser(time.monotonic() + seconds, self._progress.get().run)
+      step = await self._step(browser, state, version)
+      running = step != -1 and self._busy()
+      lines = []
+      labels = {-1: "Sign in with Microsoft", 0: "Prepare the database", 1: "Install the packages", 2: "Sign in with Microsoft"}
+      if step == -1:
+        self._event("login_required")
+      elif state == "initialized":
+        self._event("authorized", action="status")
+      if browser.failed and step != -1:
+        lines.append("<p>A step failed. Check the service log before continuing.</p>")
+      if running:
+        lines.append("<p>Setup is running.</p>")
+      elif step == 3:
+        if not browser.failed:
+          lines.append("<p>The server is updated. Set SETUP_ENABLED to 0 and restart.</p>")
+      else:
+        if step == 2:
+          lines.append("<p>The first sign-in initializes the administrator.</p>")
+        proof = secrets.token_urlsafe(32)
+        browser.action = (step, version, proof)
+        lines.append('<form method="post" action="/"><input type="hidden" name="step" value="%d"><input type="hidden" name="proof" value="%s">'
+                     '<button>%s</button></form>' % (step, proof, labels[step]))
+        if step in (-1, 2):
+          lines += ["<p><button disabled>%s: coming soon</button></p>" % name for name in COMING_SOON]
+      response = HTMLResponse(DOCUMENT % ('<meta http-equiv="refresh" content="2">' if running else "", "\n".join(lines)), headers=NO_STORE)
+      if fresh:
+        self._issue(response, browser)
+      return response
+    except Exception as error:
+      return self._deny("status_unavailable", error)
+
+  async def run_step(self, http_request: Request) -> Response:
+    if self._provider is None:
+      return Response(status_code=503, headers=NO_STORE)
+    key, browser = self._browser(http_request)
+    if not browser or not browser.action:
+      return self._deny("missing_action")
+    try:
+      body = await read_body(http_request, 128)
+      if (not body or http_request.query_params
+          or http_request.headers.get("content-type", "").split(";")[0] != "application/x-www-form-urlencoded"):
+        return self._deny("invalid_form")
+      try:
+        fields = parse_qsl(body.decode("ascii"), keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+        action = StepInput.model_validate(dict(fields))
+      except ValueError:
+        return self._deny("invalid_form")
+      step = action.step
+      expected = browser.action
+      if not expected or expected[0] != step or not hmac.compare_digest(action.proof.encode(), expected[2].encode()):
+        return self._deny("invalid_action")
+      browser.action = None
+      state, version = await self._inspect()
+      if (version != expected[1] or step != await self._step(browser, state, version)
+          or self._browsers.get(key) is not browser or browser.expires <= time.monotonic()):
+        return self._deny("stale_action")
+      if step in (-1, 2):
+        await self._connect_identity()
+        challenge, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        browser.challenge = (step, version, challenge, nonce)
+        self._event("sign_in_started", step=step)
+        return RedirectResponse(self._identity.sign_in_address(challenge, nonce), status_code=303, headers=NO_STORE)
+      if step not in (0, 1) or self._busy():
+        return self._deny("step_unavailable")
+      self._task = asyncio.create_task(self._run(browser, step, state, version))
+      return RedirectResponse("/", status_code=303, headers=NO_STORE)
+    except Exception as error:
+      return self._deny("action_unavailable", error)
+
+  async def _connect_identity(self) -> None:
+    if self._identity is None:
+      provider = MicrosoftIdentityProvider(os.environ["ENTRA_CLIENT_ID"], os.environ["ENTRA_AUTH_SECRET"], os.environ["ENTRA_AUTH_REDIRECT"])
+      await provider.connect()
+      self._identity = provider
+
+  async def complete_sign_in(self, http_request: Request) -> Response:
+    if self._provider is None:
+      return Response(status_code=503, headers=NO_STORE)
+    key, browser = self._browser(http_request)
+    pending = browser.challenge if browser else None
+    callback = CodeStateErrorInput.model_validate(dict(http_request.query_params))
+    if (not pending or not hmac.compare_digest((callback.state or "").encode(), pending[2].encode())
+        or any(len(http_request.query_params.getlist(name)) > 1 for name in ("code", "state", "error"))):
+      return self._deny("invalid_callback")
+    browser.challenge = browser.action = None
+    progress = self._progress.get()
+    progress.operation = "sign_in"
+    if callback.error is not None or not callback.code:
+      return self._deny("sign_in_rejected")
+    try:
+      token = await self._identity.exchange(callback.code)
+      if not token:
+        return self._deny("invalid_code")
+      kid = self._identity.key_id(token)
+      claims = await self._identity.verify(token, next((k for k in await self._identity.fetch_keys() if k.kid == kid), None))
+      if not hmac.compare_digest((claims.nonce or "").encode(), pending[3].encode()):
+        return self._deny("invalid_nonce")
+    except Exception as failure:
+      self._event("denied", reason="identity_verification", error=type(failure).__name__)
+      return Response(status_code=403, headers=NO_STORE)
+    try:
+      mode, version = await self._inspect()
+      if (version != pending[1] or pending[0] != await self._step(browser, mode, version)
+          or browser.expires <= time.monotonic() or self._browsers.get(key) is not browser):
+        return self._deny("stale_callback")
+      provider = self._key("primitives_enums", "identity_provider.%s" % claims.provider)
+      link = await self._query("db:system:accounts:identity_read_by_subject:1", (provider, claims.subject))
+      if not isinstance(link, dict) or "ref_user_guid" not in link:
+        return self._deny("identity_unreadable")
+      user = link["ref_user_guid"]
+      if mode == "pending" and pending[0] == 2 and user is None:
+        if self._busy() or not await self._account(self._context.ref_principal_guid, "SERVICE"):
+          return self._deny("claim_unavailable")
+        user = await self._claim_admin(claims, provider, key, browser)
+      elif mode != "initialized" or pending[0] != -1 or not user:
+        return self._deny("identity_ineligible")
+      actor = str(uuid.UUID(user)).upper()
+      if not await self._authorize(actor):
+        return self._deny("service_admin_required")
+      # Rotate the cookie on elevation. Nothing about the global step or
+      # another browser's login grants access to this browser.
+      seconds = int((await self._configuration())["oauth_sign_in_seconds"])
+      if seconds <= 0 or browser.expires <= time.monotonic() or self._browsers.pop(key, None) is not browser:
+        return self._deny("expired_sign_in")
+      response = RedirectResponse("/", status_code=303, headers=NO_STORE)
+      self._issue(response, _Browser(time.monotonic() + seconds, browser.run, actor, failed=browser.failed))
+      self._event("authorized", action="sign_in")
+      return response
+    except Exception as failure:
+      return self._deny("sign_in_unavailable", failure)
+
+  async def _run(self, browser: _Browser | None, step: int, state: str, version: str) -> None:
+    p = self._progress.get()
+    try:
+      # Check again at execution, after the task has been scheduled.
+      if (state, version) != await self._inspect():
+        self._event("denied", reason="installation_changed")
         return
-      logger.info("Setup: %s", result)
-      self._results.append(result)
-    except Exception as e:
-      # The page is open to anyone while the flag is on: the reason goes to the log only.
-      logger.error("Setup: %s failed: %s", name, e)
-      self._failed = True
+      if state == "initialized":
+        if browser is None or browser.expires <= time.monotonic() or not await self._authorize(browser.actor):
+          self._event("denied", reason="service_admin_required")
+          return
+      else:
+        p.actor = "bootstrap"
+      self._event("authorized", step=step)
+      if step == 0 and state in ("initialized", "blank"):
+        await self._prepare_database(version)
+      elif step == 1 and state in ("initialized", "pending") and version == DATABASE_VERSION:
+        await self._install_packages()
+      else:
+        self._event("denied", reason="invalid_step")
+        return
+      self._event("complete", step=step)
+      if browser:
+        browser.failed = False
+    except BaseException as error:
+      if browser:
+        browser.failed = True
+      self._event("failed", step=step, error=type(error).__name__, outcome="partial_or_unknown", inspect="version_manifest_and_last_commit")
+      if not isinstance(error, Exception):
+        raise
 
-  # -- Steps -----------------------------------------------------------------
-
-  async def _prepare_database(self) -> str:
-    version = await self._read_version()
-    if version is None:
+  async def _prepare_database(self, version: str) -> None:
+    if version == "blank":
       await self._apply(self._installer)
-      return "Installed the database at %s." % await self._read_version()
-    if _version(version) > _version(DATABASE_VERSION):
-      raise RuntimeError("the database is at %s, newer than this build (%s)" % (version, DATABASE_VERSION))
-    for path in self._upgrade_scripts(version):
-      await self._apply(path)
-    reached = await self._read_version()
-    if reached != DATABASE_VERSION:
-      raise RuntimeError("the database is at %s after the version scripts, this build needs %s" % (reached, DATABASE_VERSION))
-    return "The database is at %s." % reached if reached == version else "Upgraded the database from %s to %s." % (version, reached)
+    else:
+      for path in self._upgrade_scripts(version):
+        await self._apply(path)
+    if await self._read_version() != DATABASE_VERSION:
+      raise RuntimeError("database version did not advance")
 
-  async def _install_packages(self) -> str:
-    # Every package file of the release, none named here. The order is worked
-    # out at the press, from the dependency rows of the files and of the
-    # database, by the kernel's package_order: nothing lists it (Aaron 2026-12-18).
-    files: dict[str, dict] = {}
-    for path in sorted(glob.glob(os.path.join(self._folder, "*.json.gz"))):
-      with gzip.open(path, "rt", encoding="utf-8") as f:
-        package = json.load(f)
-      files[package["package"]] = package
-    manifest = await self._query("db:service:packages:manifest_read_all:1", None) or []
+  async def _install_packages(self) -> None:
+    files = self._files
+    manifest = await self._manifest()
     sealed = {row["pub_name"] for row in manifest if row["pub_is_sealed"]}
     names = {row["key_guid"].upper(): row["pub_name"] for row in manifest} | {self._key(MANIFEST_TABLE, name): name for name in files}
     needs = {(row["ref_package_guid"].upper(), row["ref_dependency_guid"].upper()) for row in await self._query("db:service:packages:dependency_read_all:1", None) or []}
@@ -216,11 +539,8 @@ class SetupModule(BaseModule):
       for dependency in sorted(names[d] for package, d in needs if package == order[name]):
         if dependency not in sealed and dependency not in install:
           raise RuntimeError("%s needs %s, which is not sealed and has no file" % (name, dependency))
-    if not install:
-      return "The packages are installed. Nothing written."
     for name in install:
       await self._install_package(files[name])
-    return "Installed the packages: %s." % ", ".join("%s %s" % (name, files[name]["version"]) for name in install)
 
   async def _install_package(self, package: dict) -> None:
     # As the REPL's install: registered unsealed, the rows whose table exists,
@@ -229,16 +549,23 @@ class SetupModule(BaseModule):
     # merges it again by key.
     name, rows = package["package"], package["rows"]
     key = self._key(MANIFEST_TABLE, name)
-    logger.info("Setup: installing %s %s, %d rows", name, package["version"], len(rows))
+    progress = self._progress.get()
+    progress.package = name + "/" + package["version"]
+    progress.operation = "register"
+    progress.merges = 0
+    self._event("start", row_count=len(rows))
     await self._merge(MANIFEST_SCHEMA, MANIFEST_TABLE, {"key_guid": key, "ref_package_guid": key, "pub_name": name,
                                                         "pub_version": package["version"], "pub_last_version": None, "pub_is_sealed": 0})
     physical = await self._tables("db:contracts:db:physical_table_list:1")
     await self._merge_rows([row for row in rows if "%s.%s" % (row["schema"], row["table"]) in physical], key)
     await self._materialize()
     await self._merge_rows([row for row in rows if "%s.%s" % (row["schema"], row["table"]) not in physical], key)
+    progress.operation = "seal"
+    self._event("start")
     if await self._provider.execute(self._queries["db:service:packages:manifest_seal:1"], (key,), self._context.key_guid) != 1:
       raise RuntimeError("%s was not sealed" % name)
-    logger.info("Setup: %s %s sealed", name, package["version"])
+    progress.last = progress.package + ".seal"
+    self._event("committed")
 
   async def _merge_rows(self, rows: list, package: str) -> None:
     if not rows:
@@ -253,14 +580,22 @@ class SetupModule(BaseModule):
 
   async def _merge(self, schema: str, table: str, data: dict) -> None:
     # The statement is the management provider's; setup holds no query text.
+    progress = self._progress.get()
+    progress.operation = "merge.%s.%s" % (schema, table)
     text = await self._management.generate(self._context, "merge_row", schema=schema, table=table, columns=list(data))
     if await self._provider.execute(text, tuple(data.values()), self._context.key_guid) != 1:
-      raise RuntimeError("%s.%s did not take the row %s" % (schema, table, data.get("key_guid")))
+      raise RuntimeError("merge not confirmed")
+    progress.merges += 1
+    progress.last = "%s.%s.%d" % (progress.package, progress.operation, progress.merges)
+    if progress.merges == 1 or progress.merges % 100 == 0:
+      self._event("committed")
 
   async def _materialize(self) -> None:
     # Create only: the tables and procedures the rows declare and the database
     # lacks. The rows are read here, the text is the management provider's, the
     # run the worker's: no workflow engine runs in setup mode.
+    self._progress.get().operation = "create_missing"
+    self._event("start")
     script = await self._management.generate(
       self._context, "create_missing",
       tables=await self._query("db:contracts:db:table_read_all:1", None) or [],
@@ -274,72 +609,58 @@ class SetupModule(BaseModule):
       physical_procedures=await self._query("db:contracts:db:physical_procedure_read_all:1", None) or [],
     )
     if script is not None:
-      logger.info("Setup: created what was declared and missing (%d batches)", await self._worker.run(self._context, script))
+      await self._script("create_missing", script)
 
   async def _tables(self, operation: str) -> set[str]:
     return {"%s.%s" % (row["ss_name"], row["st_name"]) for row in await self._query(operation, None) or []}
 
-  async def _initialize_admin(self) -> str | None:
-    if await self._administrators():
-      return "An administrator exists. Nothing written."
-    # Before anyone is sent to Microsoft: the rows a grant refers to come with the packages.
-    await self._entitlements()
-    self._identity = MicrosoftIdentityProvider(os.environ["ENTRA_CLIENT_ID"], os.environ["ENTRA_AUTH_SECRET"], os.environ["ENTRA_AUTH_REDIRECT"])
-    await self._identity.connect()
-    self._offer = True
-    return None
-
-  async def _claim_admin(self, code: str | None, error: str | None, nonce: str) -> str:
-    # What the REPL's init admin writes, with its keys, under the setup context
-    # and with no package on any row: the account, its identity, the role and
-    # one grant of every entitlement.
-    if error or not code:
-      raise RuntimeError("Microsoft returned %s" % ("an error" if error else "no code"))
-    token = await self._identity.exchange(code)
-    if token is None:
-      raise RuntimeError("Microsoft refused the code")
-    kid = self._identity.key_id(token)
-    claims = await self._identity.verify(token, next((key for key in await self._identity.fetch_keys() if key.kid == kid), None))
-    if not hmac.compare_digest((claims.nonce or "").encode("utf-8"), nonce.encode("utf-8")):
-      raise RuntimeError("the id_token was not issued for this sign-in")
-    # Read again at the write: the REPL or another instance may have made one since the page offered.
-    if await self._administrators():
-      self._offer = False
-      return "An administrator exists. Nothing written."
-    provider = self._key("primitives_enums", "identity_provider.%s" % claims.provider)
-    link = await self._query("db:system:accounts:identity_read_by_subject:1", (provider, claims.subject))
-    # One object, always: no answer is not "no link".
-    if not isinstance(link, dict) or link.get("ref_user_guid", "") is not None:
-      raise RuntimeError("the identity is already an account, or could not be read as a new one; nothing written")
+  async def _claim_admin(self, claims: IdentityClaims, provider: str, key: str, browser: _Browser) -> str:
     entitlements = await self._entitlements()
+    if browser.expires <= time.monotonic() or self._browsers.get(key) is not browser:
+      raise ValueError("expired initial sign-in")
     user, granted = str(uuid.uuid4()).upper(), self._key("system_security_contexts", "setup")
+    p = self._progress.get()
+    p.operation = "administrator_claim"
+    p.actor = "bootstrap"
+    self._event("start")
+    params = (
+      self._key("system_accounts_identities", "%s.%s" % (claims.provider, claims.subject)), user,
+      self._key("primitives_enums", "account_kind.INTERACTIVE"), claims.email, claims.display, provider, claims.subject, claims.tenant,
+      self._key("system_accounts_roles", "%s.%s" % (user, ADMINISTRATOR_ROLE)), self._key("service_security_roles", ADMINISTRATOR_ROLE),
+      self._key("system_accounts_entitlements", "%s.%s" % (user, entitlements[0]["pub_name"])), entitlements[0]["key_guid"], granted,
+    )
     try:
-      # Parameter order is the operation's input model order.
-      created = await self._query("db:system:accounts:identity_first_seen:1", (
-        self._key("system_accounts_identities", "%s.%s" % (claims.provider, claims.subject)), user,
-        self._key("primitives_enums", "account_kind.INTERACTIVE"), claims.email, claims.display, provider, claims.subject, claims.tenant,
-        self._key("system_accounts_roles", "%s.%s" % (user, ADMINISTRATOR_ROLE)), self._key("service_security_roles", ADMINISTRATOR_ROLE),
-        self._key("system_accounts_entitlements", "%s.%s" % (user, entitlements[0]["pub_name"])), entitlements[0]["key_guid"], granted,
-      ))
-    except Exception as e:
-      # One transaction, rolled back whole. The error text can carry the subject: its type only.
-      raise RuntimeError("the administrator's rows were refused (%s)" % type(e).__name__) from None
-    if not isinstance(created, dict) or str(created.get("key_guid")).upper() != user:
-      raise RuntimeError("db:system:accounts:identity_first_seen:1 did not answer with the account it created")
-    self._offer = False
-    # No operation grants them all at once, so the rest follow one by one: a failure leaves fewer grants, never more.
-    missed = [entitlement["pub_name"] for entitlement in entitlements[1:] if await self._provider.execute(
-      self._queries["db:system:accounts:entitlement_grant:1"],
-      (self._key("system_accounts_entitlements", "%s.%s" % (user, entitlement["pub_name"])), None, user, entitlement["key_guid"], granted),
-      self._context.key_guid) != 1]
-    if missed:
-      raise RuntimeError("the administrator is in place without %s: grant them by hand" % ", ".join(missed))
-    return "Initialized the administrator."
-
-  async def _administrators(self) -> list:
-    # First login claims admin: the enabled INTERACTIVE accounts holding the role, as the live boot counts them.
-    return await self._query("db:system:accounts:role_read_administrators:1", (
-      self._key("service_security_roles", ADMINISTRATOR_ROLE), self._key("primitives_enums", "account_kind.INTERACTIVE"))) or []
+      created = await self._query("db:system:accounts:administrator_claim:1", params)
+      if not isinstance(created, dict) or str(created.get("key_guid")).upper() != user:
+        raise RuntimeError("claim result unavailable")
+    except BaseException as error:
+      self._event("failed", outcome="unknown", error=type(error).__name__, inspect="marker_account_and_grants")
+      raise
+    p.actor = user
+    p.context = p.context.model_copy(update={"ref_actor_guid": user})
+    p.last = "administrator_and_first_grant"
+    self._event("committed", grant=1, total=len(entitlements))
+    # The remaining grants are independent commits. A failed one is for
+    # operator inspection, never grounds to reopen the initial claim.
+    for ordinal, entitlement in enumerate(entitlements[1:], 2):
+      name = entitlement["pub_name"]
+      p.operation = "entitlement_grant"
+      self._event("start", grant=ordinal, total=len(entitlements))
+      try:
+        affected = await self._provider.execute(self._queries["db:system:accounts:entitlement_grant:1"], (
+          self._key("system_accounts_entitlements", "%s.%s" % (user, name)), None, user, entitlement["key_guid"], granted,
+        ), self._context.key_guid)
+        if affected != 1:
+          raise RuntimeError("grant not confirmed")
+      except BaseException as failure:
+        browser.failed = True
+        self._event("failed", grant=ordinal, outcome="partial", error=type(failure).__name__, inspect="account_grants")
+        if not isinstance(failure, Exception):
+          raise
+        continue
+      p.last = "grant.%d" % ordinal
+      self._event("committed", grant=ordinal, total=len(entitlements))
+    return user
 
   async def _entitlements(self) -> list:
     rows = await self._query("db:service:security:entitlement_read_all:1", None)
@@ -356,18 +677,27 @@ class SetupModule(BaseModule):
   # -- Database --------------------------------------------------------------
 
   async def _connect(self) -> None:
-    # The newest folder with exports: a version's own packages can only be made after it has run.
-    release = max(glob.glob(os.path.join(MIGRATIONS, "v*", "kernel.json.gz")), key=lambda path: _version(os.path.basename(os.path.dirname(path))))
-    folder = os.path.dirname(release)
-    self._folder = folder
-    self._installer = max(glob.glob(os.path.join(folder, "installer_*.sql")))
-    operations = []
-    # The administrator's operations are core's.
-    for name in ("kernel.json.gz", "core.json.gz"):
-      with gzip.open(os.path.join(folder, name), "rt", encoding="utf-8") as f:
-        operations += [row["data"] for row in json.load(f)["rows"] if row["table"] == "db_operations"]
     self._namespace = uuid.UUID(os.environ["NS_HASH"])
-    self._context = kernel_context(self._namespace, "setup")
+    release = max((path for path in glob.glob(os.path.join(MIGRATIONS, "v*", "kernel.json.gz"))
+                   if _version(os.path.basename(os.path.dirname(path))) <= _version(DATABASE_VERSION)),
+                  key=lambda path: _version(os.path.basename(os.path.dirname(path))))
+    self._folder = os.path.dirname(release)
+    self._installer = max(glob.glob(os.path.join(self._folder, "installer_*.sql")), default=None)
+    for path in sorted(glob.glob(os.path.join(self._folder, "*.json.gz"))):
+      with gzip.open(path, "rt", encoding="utf-8") as f:
+        package = json.load(f)
+      name = package["package"]
+      if (not re.fullmatch(r"[a-z][a-z0-9_]*", name) or os.path.basename(path) != name + ".json.gz"
+          or not re.fullmatch(r"\d+\.\d+\.\d+", package["version"])):
+        raise ValueError("invalid release package")
+      for row in package["rows"]:
+        if row["table"].casefold() == "service_system_configuration":
+          data = {k.casefold(): v for k, v in row["data"].items()}
+          if (str(data.get("pub_key")).strip().upper() == "TEMP_INIT_FLAG"
+              or str(uuid.UUID(data["key_guid"])).upper() == self._key("service_system_configuration", "TEMP_INIT_FLAG")):
+            raise ValueError("a package cannot set installation state")
+      self._files[name] = package
+    operations = [row["data"] for name in ("kernel", "core") for row in self._files[name]["rows"] if row["table"] == "db_operations"]
 
     providers = discover_classes("server.kernel.database_execution_providers", "_provider")
     workers = discover_classes("server.kernel.database_execution_providers", "_worker")
@@ -382,15 +712,8 @@ class SetupModule(BaseModule):
     await provider.connect()
     self._provider = provider
 
-  async def _read_version(self) -> str | None:
-    """The database_version row, None for a blank database."""
-    if self._provider is None:
-      await self._connect()
-    if await self._provider.query(self._queries["db:contracts:db:physical_table_list:1"], None, self._context.key_guid) is None:
-      return None
-    row = await self._provider.query(self._queries["db:service:system:configuration_read_version:1"], None, self._context.key_guid)
-    if row is None:
-      raise RuntimeError("the database has tables and no database_version")
+  async def _read_version(self) -> str:
+    row = await self._query("db:service:system:configuration_read_version:1", None)
     return row["pub_value"]
 
   def _upgrade_scripts(self, version: str) -> list[str]:
@@ -404,5 +727,12 @@ class SetupModule(BaseModule):
   async def _apply(self, path: str) -> None:
     with open(path, encoding="utf-8") as f:
       script = f.read()
+    await self._script(os.path.basename(path), script)
+
+  async def _script(self, name: str, script: str) -> None:
+    p = self._progress.get()
+    p.operation = name
+    self._event("start")
     batches = await self._worker.run(self._context, script)
-    logger.info("Setup: applied %s (%d batches)", os.path.basename(path), batches)
+    p.last = name if name != "create_missing" else p.package + ".create_missing"
+    self._event("committed", batches=batches)
