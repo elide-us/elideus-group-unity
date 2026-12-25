@@ -232,7 +232,7 @@ class DatabaseOperationsModule(BaseModule):
     try:
       await self._write_denial(subject)
     except Exception as e:
-      logger.error("Denial write failed (ACCESS NO_CONTEXT): %s", type(e).__name__)
+      logger.error("Denial write failed (ACCESS NO_CONTEXT %s): %s", subject, e)
     raise AccessDenied("ACCESS", "NO_CONTEXT", subject)
 
   async def _write_denial(self, subject: str) -> None:

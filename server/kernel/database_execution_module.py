@@ -1347,7 +1347,7 @@ class DatabaseExecutionModule(BaseModule):
         raise RuntimeError("no denial writer: the Manager has not started")
       await self.on_refuse(subject)
     except Exception as e:
-      logger.error("Denial write failed (ACCESS NO_CONTEXT): %s", type(e).__name__)
+      logger.error("Denial write failed (ACCESS NO_CONTEXT %s): %s", subject, e)
     raise AccessDenied("ACCESS", "NO_CONTEXT", subject)
 
 

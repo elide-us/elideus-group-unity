@@ -138,7 +138,7 @@ class KernelSecurityExecutionModule(BaseModule):
       try:
         await self._record(context)
       except Exception as e:
-        logger.error("Context row write failed before a denial (%s %s): %s", layer, reason, type(e).__name__)
+        logger.error("Context row write failed before a denial (%s %s): %s", layer, reason, e)
       # Parameter order is the operation's input model order.
       affected = await self._database.execute(DBRequest("db:system:security:denial_create:1", {
         "key_guid": str(uuid.uuid4()).upper(),
@@ -154,7 +154,7 @@ class KernelSecurityExecutionModule(BaseModule):
       # The denial landed, so its context row exists.
       self._recorded.add(context.key_guid)
     except Exception as e:
-      logger.error("Denial write failed (%s %s): %s", layer, reason, type(e).__name__)
+      logger.error("Denial write failed (%s %s %s): %s", layer, reason, subject, e)
 
   async def record(self, context: SecurityContext) -> None:
     # Deny path first: without a context the operations gate records the

@@ -49,7 +49,7 @@ class MssqlTransactionProvider(BaseDatabaseTransactionProvider):
           await cur.execute(query, params or ())
           return cur.rowcount
     except Exception as e:
-      logger.error("Execute failed attempt=%s error=%s", context_guid, type(e).__name__)
+      logger.error("Execute failed: %s", e)
       return -1
 
   async def reflect(self, queries: EngineQueries, context_guid: str) -> EngineStructure:

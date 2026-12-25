@@ -39,53 +39,29 @@ class MssqlManagementProvider(ComposedDatabaseManagementProvider):
   async def alter(self, context: SecurityContext, target: str, **params: Any) -> Any:
     match target:
       case "script":
-        return await self._run_script(context, params["script"])
+        return await self._run_script(params["script"])
       case _:
         logger.error("alter target '%s' not implemented", target)
         return None
 
-  async def _run_script(self, context: SecurityContext, script: str) -> int:
-    # aioodbc's cursor context manager commits on normal exit. Keep one
-    # explicit commit boundary so a lost commit reply stays indeterminate.
+  async def _run_script(self, script: str) -> int:
+    # One transaction: a script that fails leaves nothing behind.
     batches = [batch for batch in _BATCH_SEPARATOR.split(script) if batch.strip()]
-    if not batches:
-      raise ValueError("empty script")
     async with self._provider.pool.acquire() as conn:
       conn.autocommit = False
-      committing = False
-      settled = False
-      index = 0
       try:
-        cur = await conn.cursor()
-        try:
-          for index, batch in enumerate(batches, 1):
+        async with conn.cursor() as cur:
+          for batch in batches:
             await cur.execute(batch)
             # An error past a batch's first statement is raised only when its result is reached.
             while await cur.nextset():
               pass
-        finally:
-          await cur.close()
-        committing = True
         await conn.commit()
-        settled = True
-      except BaseException as error:
-        try:
-          await conn.rollback()
-          settled = True
-        except BaseException as rollback:
-          # Never re-enable autocommit with an unresolved transaction.
-          logger.error("Script attempt=%s batch=%d outcome=unknown error=%s rollback_error=%s",
-                       context.key_guid, index, type(error).__name__, type(rollback).__name__)
-          await conn.close()
-          raise
-        logger.error("Script attempt=%s batch=%d outcome=%s error=%s", context.key_guid, index,
-                     "unknown" if committing else "rolled_back", type(error).__name__)
+      except BaseException:
+        await conn.rollback()
         raise
-      else:
-        logger.info("Script attempt=%s batches=%d outcome=committed", context.key_guid, index)
       finally:
-        if settled:
-          conn.autocommit = True
+        conn.autocommit = True
     return len(batches)
 
   async def _generate_create_table(self, context: SecurityContext, table: str) -> Any:

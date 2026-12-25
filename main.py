@@ -1,8 +1,7 @@
 import logging
 
-from server.core.core_logging_module import install_logging
+logging.basicConfig(level=logging.INFO)
 
-install_logging()
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse

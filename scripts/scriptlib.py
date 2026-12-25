@@ -105,7 +105,7 @@ async def _fetch_json(cur):
   return json.loads(''.join(parts)) if parts else []
 
 
-async def _query_json(conn, sql: str, params: tuple = ()) -> list | dict:
+async def _query_json(conn, sql: str, params: tuple = ()) -> list:
   async with conn.cursor() as cur:
     await cur.execute(sql, params)
     return await _fetch_json(cur)
@@ -748,29 +748,6 @@ async def _populate_modules(conn, name_to_guid: dict[str, str]) -> None:
 # make_installer
 # =============================================================================
 
-# The export registry grants eligibility to ETG tables. Application tables
-# need a separate classification, including when read as installer seeds.
-INSTALLER_SEEDS = {
-  (KERNEL_SCHEMA, 'primitives_types'), (KERNEL_SCHEMA, 'primitives_enums_types'),
-  (KERNEL_SCHEMA, 'primitives_enums'), (MANIFEST_SCHEMA, MANIFEST_TABLE),
-}
-DEVELOPER_TABLES = {
-  MANIFEST_TABLE, 'service_packages_tables', 'service_packages_dependencies', 'service_security_roles',
-  'service_security_roles_groups', 'service_security_entitlements', 'service_workflow_definitions',
-  'service_audit_tables', 'system_audit_sequences', 'service_system_configuration', 'service_hosts',
-  'system_security_contexts', 'system_accounts_users', 'system_accounts_roles', 'system_accounts_entitlements',
-}
-# Only release defaults. In particular, the Discord bot and channel are
-# provisioned per environment and the installer flag is never package data.
-DEVELOPER_SETTINGS = (
-  'database_version', 'discord_command_prefix', 'discord_message_max_length', 'discord_rate_limit_delay_seconds',
-  'discord_send_interval_seconds', 'gateway_body_max_bytes', 'host_heartbeat_seconds', 'mcp_bearer_seconds',
-  'mcp_session_seconds', 'memory_body_max_characters', 'memory_confidence_weights', 'memory_page_max_entries',
-  'memory_title_max_characters', 'memory_walk_max_entries', 'oauth_code_seconds', 'oauth_sign_in_seconds',
-  'package_check_max_characters', 'stale_grace_seconds', 'workflow_poll_seconds',
-)
-
-
 async def _read_table_projection(conn, table_name: str, package_guid: str | tuple[str, ...] | None = None) -> tuple[str, list[str], list[dict]]:
   """Reads a table's projected columns (filtering pub_exclude_element = 1)
   and returns (schema, column_names, rows). The projection is sourced from
@@ -787,52 +764,21 @@ async def _read_table_projection(conn, table_name: str, package_guid: str | tupl
     f"SELECT key_guid, pub_schema FROM {_kt('db_tables')} WHERE pub_name = ? FOR JSON PATH",
     (table_name,)
   )
-  if len(table_row) != 1:
-    raise ValueError('missing or ambiguous table %s in db_tables' % table_name)
+  if not table_row:
+    raise ValueError('table %s not found in db_tables' % table_name)
   table_guid = table_row[0]['key_guid']
   schema = table_row[0]['pub_schema']
-  if package_guid is None and (schema, table_name) not in INSTALLER_SEEDS:
-    raise ValueError('unclassified installer seed %s' % table_name)
-  if schema == MANIFEST_SCHEMA and table_name == 'system_discord_guilds':
-    # The existing registry includes this synchronized runtime table.
-    return schema, [], []
-  if schema != KERNEL_SCHEMA and (schema != MANIFEST_SCHEMA or table_name not in DEVELOPER_TABLES):
-    raise ValueError('unclassified export table %s' % table_name)
 
   columns = await _read_seed_column_projection(conn, table_guid, keep=PIPELINE_COLUMNS)
-  if 'ref_package_guid' not in columns:
-    raise ValueError('missing package ownership projection for %s' % table_name)
+  if not columns:
+    return (schema, [], [])
 
   where: list[str] = []
   params: list = []
-  if package_guid is not None:
-    if not package_guid:
-      raise ValueError('empty package ownership filter')
+  if package_guid and 'ref_package_guid' in columns:
     owners = (package_guid,) if isinstance(package_guid, str) else tuple(package_guid)
     where.append('ref_package_guid IN (%s)' % ', '.join('?' * len(owners)))
     params.extend(owners)
-  if schema == MANIFEST_SCHEMA:
-    # Package ownership alone does not make a runtime row developer data.
-    if table_name == 'service_system_configuration':
-      where.append('pub_key IN (%s) AND key_guid <> ?' % ', '.join('?' * len(DEVELOPER_SETTINGS)))
-      params.extend(DEVELOPER_SETTINGS)
-      params.append(_guid(table_name, 'TEMP_INIT_FLAG'))
-    elif table_name in ('system_accounts_users', 'system_accounts_roles', 'system_accounts_entitlements'):
-      field = 'key_guid' if table_name == 'system_accounts_users' else 'ref_user_guid'
-      if field == 'key_guid':
-        where.append('(' + ' OR '.join(['(key_guid = ? AND ref_kind_enum_guid = ?)'] * 3) + ')')
-        for name in ('service', 'system', 'anonymous'):
-          params.extend((_guid(table_name, name), _guid('primitives_enums', 'account_kind.' + name.upper())))
-      else:
-        where.append('ref_user_guid IN (?, ?, ?)')
-        params.extend(_guid('system_accounts_users', name) for name in ('service', 'system', 'anonymous'))
-        where.append('ref_granted_context_guid = ? AND pub_revoked_on IS NULL')
-        params.append(_guid('system_security_contexts', 'setup'))
-    elif table_name in ('service_hosts', 'system_security_contexts'):
-      where.append('key_guid = ?')
-      params.append(_guid(table_name, 'setup'))
-    elif table_name == 'system_audit_sequences':
-      columns = [c for c in columns if c != 'pub_last_number']
   # Clustered key order: no sort, deterministic, not for human reading.
   order_by = 'key_guid'
   select_list = ', '.join(columns)
@@ -1110,7 +1056,6 @@ async def make_installer(conn, prefix: str = 'installer') -> str:
   # checked-in kernel DDL when the database round-trips.
   sections: list[str] = []
   sections.append('SET ANSI_NULLS ON;\nGO\nSET QUOTED_IDENTIFIER ON;\nGO\n')
-  sections.append("IF ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION'), 0) <> 1 OR EXISTS (SELECT 1 FROM sys.tables) THROW 50000, N'Installer requires a verified blank database', 1;\nGO\n")
   # A wipe leaves the schema behind; a database that never had one needs it first.
   sections.append("IF SCHEMA_ID(N'%s') IS NULL EXEC(N'CREATE SCHEMA [%s]');\nGO\n" % (KERNEL_SCHEMA, KERNEL_SCHEMA))
 
@@ -1153,9 +1098,7 @@ async def make_installer(conn, prefix: str = 'installer') -> str:
   sections.append(_build_table_seed(MANIFEST_SCHEMA, 'service_system_configuration',
     ['key_guid', 'ref_package_guid', 'pub_key', 'pub_value'],
     [{'key_guid': _guid('service_system_configuration', 'database_version'), 'ref_package_guid': KERNEL_GUID,
-      'pub_key': 'database_version', 'pub_value': DATABASE_VERSION},
-     {'key_guid': _guid('service_system_configuration', 'TEMP_INIT_FLAG'), 'ref_package_guid': None,
-      'pub_key': 'TEMP_INIT_FLAG', 'pub_value': '1'}]))
+      'pub_key': 'database_version', 'pub_value': DATABASE_VERSION}]))
   sections.append('GO')
   sections.append('')
 
@@ -1712,12 +1655,6 @@ async def install(conn, path: str) -> None:
     return
 
   rows = package.get('rows', [])
-  for row in rows:
-    if row['table'].casefold() == 'service_system_configuration':
-      data = {k.casefold(): v for k, v in row['data'].items()}
-      if (str(data.get('pub_key')).strip().upper() == 'TEMP_INIT_FLAG'
-          or str(uuid.UUID(data['key_guid'])).upper() == _guid('service_system_configuration', 'TEMP_INIT_FLAG')):
-        raise ValueError('a package cannot set installation state')
 
   # Rows whose target table is already physical merge now; the rest wait
   # for materialize. Same membership test _materialize uses.
@@ -2160,7 +2097,8 @@ async def uninstall(conn, pkg_name: str, confirm: bool = False) -> None:
 # context and with ref_package_guid NULL on every row (operational data, no
 # package owns it): the INTERACTIVE account (random key, enabled, display and
 # email = the signed-in username), its MICROSOFT identity, ROLE_GLOBAL_ADMIN
-# and one grant of every entitlement. Reports counts without account data.
+# and one grant of every entitlement. Prints the username and what was
+# written; never a token, never an account key.
 # =============================================================================
 
 async def init_admin(conn) -> None:
@@ -2176,7 +2114,7 @@ async def init_admin(conn) -> None:
   # authenticate() blocks until the browser flow ends; run it off the event loop.
   record = await asyncio.to_thread(credential.authenticate, scopes=['User.Read'])
   subject = str(uuid.UUID(record.home_account_id.split('.')[0])).upper()
-  print('Signed in with Microsoft.')
+  print('Signed in as %s' % record.username)
   provider_guid = _guid('primitives_enums', 'identity_provider.MICROSOFT')
   existing = await _query_json(
     conn,
@@ -2198,28 +2136,28 @@ async def init_admin(conn) -> None:
   )
   context_guid = _guid('system_security_contexts', 'setup')
   user_guid = str(uuid.uuid4()).upper()
-  # Use the same atomic claim as Setup. The outer transaction keeps this
-  # command's all-or-nothing behaviour for the remaining grants as well.
-  operations = await _query_json(conn,
-    """SELECT [do].[pub_query_mssql] FROM [etg].[db_operations] AS [do]
-       WHERE [do].[pub_op] = 'db:system:accounts:administrator_claim:1' FOR JSON PATH""")
-  if len(operations) != 1 or not entitlements:
-    raise RuntimeError('install the release packages before initializing the administrator')
-  first = entitlements[0]
   await _execute(conn, 'BEGIN TRANSACTION')
   try:
-    created = await _query_json(conn, operations[0]['pub_query_mssql'], (
-      _guid('system_accounts_identities', 'MICROSOFT.%s' % subject), user_guid,
-      _guid('primitives_enums', 'account_kind.INTERACTIVE'), record.username, record.username,
-      provider_guid, subject, record.tenant_id,
-      _guid('system_accounts_roles', '%s.ROLE_GLOBAL_ADMIN' % user_guid),
-      _guid('service_security_roles', 'ROLE_GLOBAL_ADMIN'),
-      _guid('system_accounts_entitlements', '%s.%s' % (user_guid, first['pub_name'])),
-      first['key_guid'], context_guid,
-    ))
-    if not isinstance(created, dict) or created.get('key_guid', '').upper() != user_guid:
-      raise RuntimeError('initial claim did not confirm the account')
-    for e in entitlements[1:]:
+    await _execute(
+      conn,
+      f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_accounts_users')} ([key_guid], [ref_package_guid], [ref_kind_enum_guid], [pub_email], [pub_display], [pub_is_enabled])
+         VALUES (?, NULL, ?, ?, ?, 1)""",
+      (user_guid, _guid('primitives_enums', 'account_kind.INTERACTIVE'), record.username, record.username)
+    )
+    await _execute(
+      conn,
+      f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_accounts_identities')} ([key_guid], [ref_package_guid], [ref_user_guid], [ref_provider_enum_guid], [pub_subject], [pub_tenant])
+         VALUES (?, NULL, ?, ?, ?, ?)""",
+      (_guid('system_accounts_identities', 'MICROSOFT.%s' % subject), user_guid, provider_guid, subject, record.tenant_id)
+    )
+    await _execute(
+      conn,
+      f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_accounts_roles')} ([key_guid], [ref_package_guid], [ref_user_guid], [ref_role_guid], [ref_granted_context_guid], [pub_granted_on])
+         VALUES (?, NULL, ?, ?, ?, SYSDATETIMEOFFSET())""",
+      (_guid('system_accounts_roles', '%s.ROLE_GLOBAL_ADMIN' % user_guid), user_guid,
+       _guid('service_security_roles', 'ROLE_GLOBAL_ADMIN'), context_guid)
+    )
+    for e in entitlements:
       await _execute(
         conn,
         f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_accounts_entitlements')} ([key_guid], [ref_package_guid], [ref_user_guid], [ref_entitlement_guid], [ref_granted_context_guid], [pub_granted_on])
@@ -2230,10 +2168,10 @@ async def init_admin(conn) -> None:
   except Exception:
     await _execute(conn, 'IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION')
     raise
-  print('  system_accounts_users: 1 (INTERACTIVE, enabled)')
+  print('  system_accounts_users: 1 (INTERACTIVE, enabled, %s)' % record.username)
   print('  system_accounts_identities: 1 (MICROSOFT)')
   print('  system_accounts_roles: 1 (ROLE_GLOBAL_ADMIN)')
-  print('  system_accounts_entitlements: %d' % len(entitlements))
+  print('  system_accounts_entitlements: %d (%s)' % (len(entitlements), ', '.join(e['pub_name'] for e in entitlements)))
   print('Init admin complete.')
 
 
