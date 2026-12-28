@@ -139,6 +139,11 @@ class MemoryMaintenance(BaseModel):
 # counters, weights and links work as they did there, on purpose: TheOracleMCP
 # entry CF9CBAEF-24EB-4CFF-975F-400ACD61614E.
 #
+# Every entry and thread belongs to one organization. A call works in the
+# organization of its context and nowhere else: every operation is handed
+# that organization and the caller's account, and answers only where the
+# caller is an active member. A key of another organization is no entry.
+#
 # -- Dependencies ------------------------------------------------------------
 #   DatabaseOperationsModule
 #   EnvironmentVariablesModule (NS_HASH: the keys by formula)
@@ -460,13 +465,17 @@ class MemoryExecutionModule(BaseModule):
 
   async def _one(self, op: str, params: dict, context: SecurityContext) -> dict:
     # These operations always answer with one object: no answer is a failure.
-    row = await self._database.query(DBRequest(op, params, context))
+    row = await self._database.query(DBRequest(op, {**params, **self._scope(context)}, context))
     if not isinstance(row, dict):
       raise RuntimeError("%s did not answer" % op)
     return self._plain(row)
 
   async def _rows(self, op: str, params: dict, context: SecurityContext) -> list[dict]:
-    return [self._plain(row) for row in await self._database.query(DBRequest(op, params, context)) or []]
+    return [self._plain(row) for row in await self._database.query(DBRequest(op, {**params, **self._scope(context)}, context)) or []]
+
+  def _scope(self, context: SecurityContext) -> dict[str, str]:
+    # The last two fields of every operation's input model.
+    return {"ref_organization_guid": context.ref_organization_guid, "ref_actor_guid": context.ref_actor_guid}
 
   def _plain(self, row: dict) -> dict:
     # A caller is told what a column holds, not who may read it.

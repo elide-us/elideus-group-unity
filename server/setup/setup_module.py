@@ -291,8 +291,9 @@ class SetupModule(BaseModule):
 
   async def _claim_admin(self, code: str | None, error: str | None, nonce: str) -> str:
     # What the REPL's init admin writes, with its keys, under the setup context
-    # and with no package on any row: the account, its identity, the role and
-    # one grant of every entitlement.
+    # and with no package on any row: the account, its home organization and
+    # its membership of it as MANAGER, its identity, the role and one grant of
+    # every entitlement.
     if error or not code:
       raise RuntimeError("Microsoft returned %s" % ("an error" if error else "no code"))
     token = await self._identity.exchange(code)
@@ -314,12 +315,17 @@ class SetupModule(BaseModule):
     entitlements = await self._entitlements()
     user, granted = str(uuid.uuid4()).upper(), self._key("system_security_contexts", "setup")
     try:
+      # The membership's record number: burned once drawn, as any number is.
+      issued = await self._query("db:system:audit:sequence_next:1", (
+        self._key("system_audit_sequences", "organization_membership"), self._key("modules", self.__class__.__name__), None, None))
       # Parameter order is the operation's input model order.
       created = await self._query("db:system:accounts:identity_first_seen:1", (
         self._key("system_accounts_identities", "%s.%s" % (claims.provider, claims.subject)), user,
         self._key("primitives_enums", "account_kind.INTERACTIVE"), claims.email, claims.display, provider, claims.subject, claims.tenant,
         self._key("system_accounts_roles", "%s.%s" % (user, ADMINISTRATOR_ROLE)), self._key("service_security_roles", ADMINISTRATOR_ROLE),
         self._key("system_accounts_entitlements", "%s.%s" % (user, entitlements[0]["pub_name"])), entitlements[0]["key_guid"], granted,
+        str(uuid.uuid4()).upper(), self._key("primitives_enums", "organization_kind.PERSONAL"),
+        str(uuid.uuid4()).upper(), self._key("primitives_enums", "organization_role.MANAGER"), issued["pub_number_to"],
       ))
     except Exception as e:
       # One transaction, rolled back whole. The error text can carry the subject: its type only.

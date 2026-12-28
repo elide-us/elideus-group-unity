@@ -21,6 +21,7 @@ from server.kernel.kernel_configuration_module import KernelConfigurationModule
 from server.kernel.kernel_security_operations_module import KernelSecurityOperationsModule
 from server.helpers import deterministic_guid, discover_classes
 from .auth_execution_providers import BaseIdentityProvider, IdentityClaims, PublishedKey
+from .organizations_operations_module import OrganizationsOperationsModule
 from .security_operations_module import SecurityOperationsModule
 from .users_operations_module import UsersOperationsModule
 
@@ -51,6 +52,13 @@ class SessionTokens(BaseModel):
 # opened a session, for the gateway to put in the cookie. SignInStart is where
 # the React page may sign in, and the start token the gateway puts in the
 # start cookie, never in the page's hands.
+
+# Whom a proved bearer or access token speaks for, and in which organization.
+# For the gateway: never for a client, never for a log.
+class SessionAccount(BaseModel):
+  ref_user_guid: str
+  ref_organization_guid: str
+
 
 class ProtectedResource(BaseModel):
   resource: str
@@ -138,6 +146,14 @@ class CredentialRefused(Exception):
 # also names its issuer and audience. Until the account is known nothing is
 # kept: the sign-in in progress travels signed in the provider's state.
 #
+# -- Organizations -----------------------------------------------------------
+# A session is for one organization, fixed when it opens. A client ID is one
+# account's, for one organization: the account that signs in through it must
+# be its owner and an active member of that organization, or the sign-in is
+# refused and no session opens. A browser sign-in opens in the account's
+# home organization. The gateway mints each request's context with the
+# session's organization.
+#
 # -- Browser sign-in ---------------------------------------------------------
 # The React page signs in through the same provider round trip, and ends in
 # the same session a client's own sign-in opens: channel RPC, lifetime
@@ -195,7 +211,8 @@ class CredentialRefused(Exception):
 #   sign_in(context, provider, token, fingerprint) -> SessionTokens
 #   refresh(context, refresh_token, fingerprint) -> SessionTokens
 #   sign_out(context, refresh_token, fingerprint) -> None
-#   resolve_bearer(bearer) -> str        the account key; raises CredentialRefused
+#   resolve_bearer(bearer) -> SessionAccount   the account and the session's
+#                                        organization; raises CredentialRefused
 #   protected_resource(context) -> ProtectedResource
 #   authorization_server(context) -> AuthorizationServer
 #   authorize(context, client_id, redirect_uri, response_type, code_challenge,
@@ -205,7 +222,7 @@ class CredentialRefused(Exception):
 #                                        (OAUTH only, bound by sign_in_token)
 #   token(context, grant_type, code, code_verifier, redirect_uri, client_id,
 #         refresh_token, resource) -> AccessToken
-#   resolve_access_token(token) -> str   the account key; raises CredentialRefused
+#   resolve_access_token(token) -> SessionAccount   raises CredentialRefused
 #
 # -- Dependencies ------------------------------------------------------------
 #   DatabaseOperationsModule
@@ -213,7 +230,9 @@ class CredentialRefused(Exception):
 #   KernelConfigurationModule (the oauth_ and mcp_ lifetimes)
 #   KernelSecurityOperationsModule (mint, deny)
 #   SecurityOperationsModule (resolve_decoration: a disabled account is refused)
-#   UsersOperationsModule (resolve, first_seen)
+#   UsersOperationsModule (resolve, first_seen, organization)
+#   OrganizationsOperationsModule (membership: a client's organization admits
+#   only its members)
 #   auth_execution_providers/*_identity_provider
 # ----------------------------------------------------------------------------
 
@@ -288,6 +307,8 @@ class AuthExecutionModule(BaseModule):
     self._kernel_security: KernelSecurityOperationsModule | None = None
     self._security: SecurityOperationsModule | None = None
     self._users: UsersOperationsModule | None = None
+    self._organizations: OrganizationsOperationsModule | None = None
+    self._service_organization: str | None = None
     self._providers: dict[str, BaseIdentityProvider] = {}
     self._states: dict[str, _ProviderState] = {}
     self._namespace: uuid.UUID | None = None
@@ -313,6 +334,8 @@ class AuthExecutionModule(BaseModule):
     await self._security.await_ready()
     self._users = self.get_module(UsersOperationsModule)
     await self._users.await_ready()
+    self._organizations = self.get_module(OrganizationsOperationsModule)
+    await self._organizations.await_ready()
     configuration = self.get_module(KernelConfigurationModule)
     await configuration.await_ready()
     self._namespace = uuid.UUID(env.get("NS_HASH"))
@@ -331,7 +354,10 @@ class AuthExecutionModule(BaseModule):
     self._code_seconds = int(configuration.get("oauth_code_seconds"))
     self._access_seconds = int(configuration.get("mcp_bearer_seconds"))
     self._grant_seconds = int(configuration.get("mcp_session_seconds"))
-    await self._load_addresses(kernel_context(self._namespace, env.get_hostname()))
+    kernel = kernel_context(self._namespace, env.get_hostname())
+    # Auth's own work is the service's: its contexts are in the service's organization.
+    self._service_organization = kernel.ref_organization_guid
+    await self._load_addresses(kernel)
     for stem, provider in discover_classes(f"{__package__}.auth_execution_providers", "_provider").items():
       if not stem.endswith(PROVIDER_SUFFIX):
         raise ImportError("identity provider '%s' is not named <provider>%s" % (stem, PROVIDER_SUFFIX))
@@ -354,7 +380,7 @@ class AuthExecutionModule(BaseModule):
 
   async def on_seal(self):
     system = deterministic_guid(self._namespace, "system_accounts_users", SYSTEM_ACCOUNT)
-    self._context = self._kernel_security.mint(None, system, system, CHANNEL, True)
+    self._context = self._kernel_security.mint(None, system, system, CHANNEL, True, self._service_organization)
     for provider in self._providers.values():
       await provider.connect()
     # The published keys, before the first sign-in. A provider that is down
@@ -383,6 +409,8 @@ class AuthExecutionModule(BaseModule):
     self._context = None
     self._secret = b""
     self._namespace = None
+    self._organizations = None
+    self._service_organization = None
     self._users = None
     self._security = None
     self._kernel_security = None
@@ -418,7 +446,7 @@ class AuthExecutionModule(BaseModule):
     account, claims = await self._identify(context, provider, token, None, SIGN_IN)
     session = str(uuid.uuid4()).upper()
     refresh_token, refresh_hash = self._new_refresh(session)
-    await self._open_session(session, account, claims, CHANNEL, fingerprint, refresh_hash, SESSION_SECONDS)
+    await self._open_session(session, account, claims, CHANNEL, fingerprint, refresh_hash, SESSION_SECONDS, await self._users.organization(self._auth_context(), account))
     logger.info("Session opened (%s)", provider)
     return SessionTokens(bearer=self._bearer(session, refresh_hash), refresh_token=refresh_token, expires_in=BEARER_SECONDS)
 
@@ -508,11 +536,14 @@ class AuthExecutionModule(BaseModule):
       return self._sent_back(started, {"error": "access_denied"})
     except ServiceUnavailable:
       return self._sent_back(started, {"error": "temporarily_unavailable"})
+    organization = await self._client_organization(context, started["cid"], account)
+    if organization is None:
+      return self._sent_back(started, {"error": "access_denied"})
     session = str(uuid.uuid4()).upper()
     now = int(time.time())
     grant = jwt.encode({"sid": session, "cid": started["cid"], "uri": started["uri"], "cch": started["cch"], "jti": secrets.token_urlsafe(16),
                         "iat": now, "exp": now + self._code_seconds}, self._key("oauth-code"), algorithm=BEARER_ALGORITHM)
-    await self._open_session(session, account, claims, MCP_CHANNEL, self._client_fingerprint(started["cid"]), self._key("mcp-code:" + grant), self._grant_seconds)
+    await self._open_session(session, account, claims, MCP_CHANNEL, self._client_fingerprint(started["cid"]), self._key("mcp-code:" + grant), self._grant_seconds, organization)
     logger.info("MCP session opened (%s, client %s)", name, started["cid"])
     return self._sent_back(started, {"code": grant})
 
@@ -533,7 +564,7 @@ class AuthExecutionModule(BaseModule):
     account, claims = await self._identify(context, started["prv"], token, started["non"], CALLBACK)
     session = str(uuid.uuid4()).upper()
     refresh_token, refresh_hash = self._new_refresh(session)
-    await self._open_session(session, account, claims, CHANNEL, start["fpr"], refresh_hash, SESSION_SECONDS)
+    await self._open_session(session, account, claims, CHANNEL, start["fpr"], refresh_hash, SESSION_SECONDS, await self._users.organization(self._auth_context(), account))
     logger.info("Browser session opened (%s)", started["prv"])
     return SignInPage(client=None, host=None, options=[], redirect="/", refresh_token=refresh_token)
 
@@ -572,11 +603,11 @@ class AuthExecutionModule(BaseModule):
 
   # -- The gateway's calls ---------------------------------------------------
 
-  async def resolve_bearer(self, bearer: str) -> str:
+  async def resolve_bearer(self, bearer: str) -> SessionAccount:
     row = await self._named_session(bearer)
     return self._verified(bearer, row, self._bearer_key(row["key_guid"], row["pub_refresh_hash"]), {"require_exp": True, "require_iat": True})
 
-  async def resolve_access_token(self, token: str) -> str:
+  async def resolve_access_token(self, token: str) -> SessionAccount:
     row = await self._named_session(token)
     return self._verified(token, row, self._access_key(row["key_guid"], row["pub_refresh_hash"]),
                           {"require_exp": True, "require_iat": True, "require_aud": True, "require_iss": True}, self._resource, self._issuer)
@@ -599,7 +630,7 @@ class AuthExecutionModule(BaseModule):
       raise CredentialRefused(REVOKED)
     return row
 
-  def _verified(self, bearer: str, row: dict, key: str, options: dict, audience: str | None = None, issuer: str | None = None) -> str:
+  def _verified(self, bearer: str, row: dict, key: str, options: dict, audience: str | None = None, issuer: str | None = None) -> SessionAccount:
     try:
       verified = jwt.decode(bearer, key, algorithms=[BEARER_ALGORITHM], options=options, audience=audience, issuer=issuer)
     except Exception:
@@ -608,7 +639,7 @@ class AuthExecutionModule(BaseModule):
       raise CredentialRefused(REVOKED) from None
     if verified.get("sid") != row["key_guid"]:
       raise CredentialRefused(NO_IDENTITY)
-    return row["ref_user_guid"]
+    return SessionAccount(ref_user_guid=row["ref_user_guid"], ref_organization_guid=row["ref_organization_guid"])
 
   # -- Provider outages ------------------------------------------------------
 
@@ -694,7 +725,7 @@ class AuthExecutionModule(BaseModule):
   async def _require_enabled(self, context: SecurityContext, account: str, subject: str) -> None:
     # The decoration read refuses an account that is not found or not
     # enabled; it reads under a context for that account and writes nothing.
-    probe = self._kernel_security.mint(self._auth_context().key_guid, account, account, CHANNEL, True)
+    probe = self._kernel_security.mint(self._auth_context().key_guid, account, account, CHANNEL, True, self._service_organization)
     try:
       await self._security.resolve_decoration(probe)
     except Exception:
@@ -729,7 +760,7 @@ class AuthExecutionModule(BaseModule):
     await self._require_enabled(context, account, subject)
     return account, claims
 
-  async def _open_session(self, session: str, account: str, claims: IdentityClaims, channel: str, fingerprint: str, secret_hash: str, lifetime_seconds: int) -> None:
+  async def _open_session(self, session: str, account: str, claims: IdentityClaims, channel: str, fingerprint: str, secret_hash: str, lifetime_seconds: int, organization: str) -> None:
     row = await self._database.query(DBRequest("db:system:accounts:session_create:1", {
       "key_guid": session,
       "ref_user_guid": account,
@@ -738,6 +769,7 @@ class AuthExecutionModule(BaseModule):
       "pub_fingerprint": fingerprint,
       "pub_refresh_hash": secret_hash,
       "pub_lifetime_seconds": lifetime_seconds,
+      "ref_organization_guid": organization,
     }, self._auth_context()))
     if not isinstance(row, dict) or str(row.get("key_guid") or "").upper() != session:
       raise RuntimeError("db:system:accounts:session_create:1 did not answer with the session it created")
@@ -785,9 +817,26 @@ class AuthExecutionModule(BaseModule):
     if row["pub_client_id"] != client_id or row.get("pub_is_live") is not True:
       # The database compares without case; a client id does not.
       await self._refuse(context, IDENTITY, INVALID_CLIENT, subject)
-    if not isinstance(row.get("pub_name"), str) or not isinstance(row.get("pub_redirect_uris"), list):
+    if not all(isinstance(row.get(n), str) and row.get(n) for n in ("pub_name", "ref_user_guid", "ref_organization_guid")) or not isinstance(row.get("pub_redirect_uris"), list):
       raise RuntimeError("db:system:accounts:client_read:1 returned a row that is not a client")
     return row
+
+  async def _client_organization(self, context: SecurityContext, client_id: str, account: str) -> str | None:
+    # The organization a client ID signs its owner into. A client ID is one
+    # account's: anyone else, or an owner who is no longer a member of its
+    # organization, is refused and the refusal recorded. None is a refusal.
+    try:
+      client = await self._client(context, client_id, CALLBACK)
+    except AccessDenied:
+      return None
+    organization = client["ref_organization_guid"].upper()
+    if client["ref_user_guid"].upper() != account:
+      await self._kernel_security.deny(context, IDENTITY, INVALID_CLIENT, CALLBACK)
+      return None
+    if await self._organizations.membership(self._auth_context(), organization, account) is None:
+      await self._kernel_security.deny(context, AUTHORIZATION, NO_GRANT, CALLBACK)
+      return None
+    return organization
 
   def _registered(self, asked: str | None, registered: list[str]) -> str | None:
     # A loopback redirect matches on any port (RFC 8252 7.3). Compared as text,
@@ -859,11 +908,12 @@ class AuthExecutionModule(BaseModule):
       raise RuntimeError("db:system:accounts:session_read:1 did not answer")
     if row["key_guid"] is None:
       return None
-    names = ("key_guid", "ref_user_guid", "pub_fingerprint", "pub_refresh_hash")
+    names = ("key_guid", "ref_user_guid", "ref_organization_guid", "pub_fingerprint", "pub_refresh_hash")
     if not all(isinstance(row.get(n), str) and row.get(n) for n in names) or not isinstance(row.get("pub_is_live"), bool):
       raise RuntimeError("db:system:accounts:session_read:1 returned a row that is not a session")
     row["key_guid"] = row["key_guid"].upper()
     row["ref_user_guid"] = row["ref_user_guid"].upper()
+    row["ref_organization_guid"] = row["ref_organization_guid"].upper()
     return row
 
   def _new_refresh(self, session: str) -> tuple[str, str]:
