@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # Database schema version this kernel is built for. Setup mode compares it
 # with the database_version configuration row; the installer and migration
 # scripts are generated from it.
-DATABASE_VERSION = "0.3.7"
+DATABASE_VERSION = "0.3.8"
 
 # The code a host ends its process with when its registry row says
 # RELOADING, for the host runtime to restart it on: neither 0 (setup mode's
@@ -250,6 +250,7 @@ class SecurityContext(BaseModel):
   ref_host_guid: str
   ref_instance_guid: str
   pub_sealed: bool
+  ref_organization_guid: str
 
 
 # ----------------------------------------------------------------------------
@@ -322,7 +323,8 @@ class DatabaseVersionMismatch(RuntimeError):
 # system_security_contexts:kernel.<hostname>.<pid>. Actor and principal are
 # the service account (system_accounts_users:service); no parent; channel KERNEL; host
 # and instance are both this process's registered service_hosts row
-# (instance_key). Not sealed. KernelSecurityExecutionModule writes its row
+# (instance_key). Not sealed. Its organization is the service account's own
+# (system_organizations:service). KernelSecurityExecutionModule writes its row
 # once the host row exists.
 # ----------------------------------------------------------------------------
 
@@ -338,4 +340,5 @@ def kernel_context(namespace: uuid.UUID, hostname: str) -> SecurityContext:
     ref_host_guid=instance,
     ref_instance_guid=instance,
     pub_sealed=False,
+    ref_organization_guid=deterministic_guid(namespace, 'system_organizations', 'service'),
   )

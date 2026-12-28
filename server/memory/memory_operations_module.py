@@ -11,8 +11,8 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # MemoryOperationsModule
 # ----------------------------------------------------------------------------
 # Manager (Operations) for the Memory component: the one way in to the design
-# record. Every function is an RPC function (urn:agent:memory:*:1), offered as
-# a tool on the MCP channel.
+# record. Every function is an RPC function (urn:memory:agent:*:1), offered as
+# a tool on the MCP channel. Each works in the caller's organization only.
 #
 # -- Dependencies ------------------------------------------------------------
 #   MemoryExecutionModule

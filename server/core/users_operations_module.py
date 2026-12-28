@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #     is already linked answers with its account and writes nothing.
 #     The account key is for the caller inside the server: never for a
 #     client, never for a log.
+#   organization(context, user_guid) -> str
+#     The account's home organization.
 #
 # -- Dependencies ------------------------------------------------------------
 #   UsersExecutionModule
@@ -77,6 +79,9 @@ class UsersOperationsModule(BaseModule):
     tenant = self._text(tenant, TENANT_LENGTH, "tenant")
     email = self._text(email, EMAIL_LENGTH, "email")
     return await self._execution.first_seen(context, provider, subject, tenant, email, display)
+
+  async def organization(self, context: SecurityContext, user_guid: str) -> str:
+    return await self._execution.organization(context, user_guid)
 
   def _identity(self, provider: str, subject: str) -> tuple[str, str]:
     # Exact forms only: nothing is trimmed, folded or converted on the way in.

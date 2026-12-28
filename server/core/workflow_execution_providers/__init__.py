@@ -47,6 +47,7 @@ class WorkflowQueueClaim(BaseModel):
   ref_principal_guid: str
   ref_context_guid: str | None = None
   ref_actor_guid: str
+  ref_organization_guid: str
 
 
 # ----------------------------------------------------------------------------
