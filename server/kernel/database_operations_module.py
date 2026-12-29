@@ -8,7 +8,7 @@ from . import AccessDenied, BaseModule, InputRefused, SecurityContext, kernel_co
 from .database_execution_module import DatabaseExecutionModule, GraphNode, GraphRows, GraphStructure, PackageFile, PackageReport, PackageRow
 from .database_execution_providers import EngineQueries
 from .environment_variables_module import EnvironmentVariablesModule
-from server.helpers import deterministic_guid
+from server.helpers import deterministic_guid, unpackaged_key
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
@@ -246,7 +246,7 @@ class DatabaseOperationsModule(BaseModule):
     # Parameter order is the operation's input model order.
     params = (
       str(uuid.uuid4()).upper(),
-      None,
+      unpackaged_key(self._namespace),
       self._kernel.key_guid,
       deterministic_guid(self._namespace, "primitives_enums", "security_layer.ACCESS"),
       deterministic_guid(self._namespace, "primitives_enums", "denial_reason.NO_CONTEXT"),

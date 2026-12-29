@@ -6,7 +6,7 @@ from . import AccessDenied, BaseModule, SecurityContext, kernel_context
 from .database_operations_module import DatabaseOperationsModule, DBRequest
 from .environment_variables_module import EnvironmentVariablesModule
 from .host_operations_module import HostOperationsModule
-from server.helpers import deterministic_guid
+from server.helpers import deterministic_guid, unpackaged_key
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
@@ -143,7 +143,7 @@ class KernelSecurityExecutionModule(BaseModule):
       # Parameter order is the operation's input model order.
       affected = await self._database.execute(DBRequest("db:system:security:denial_create:1", {
         "key_guid": str(uuid.uuid4()).upper(),
-        "ref_package_guid": None,
+        "ref_package_guid": unpackaged_key(self._namespace),
         "ref_context_guid": context.key_guid,
         "ref_layer_enum_guid": self._member("security_layer", layer),
         "ref_reason_enum_guid": self._member("denial_reason", reason),
@@ -177,10 +177,10 @@ class KernelSecurityExecutionModule(BaseModule):
 
   async def _write_context(self, context: SecurityContext) -> None:
     # Parameter order is the operation's input model order. The row is
-    # operational data: no package.
+    # operational data: unpackaged.
     affected = await self._database.execute(DBRequest("db:system:security:context_create:1", {
       "key_guid": context.key_guid,
-      "ref_package_guid": None,
+      "ref_package_guid": unpackaged_key(self._namespace),
       "ref_actor_guid": context.ref_actor_guid,
       "ref_principal_guid": context.ref_principal_guid,
       "ref_parent_context_guid": context.ref_parent_context_guid,

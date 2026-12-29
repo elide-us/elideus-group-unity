@@ -84,6 +84,10 @@ def _guid(entity_type: str, natural_key: str) -> str:
 KERNEL_GUID = _guid(MANIFEST_TABLE, 'kernel')
 CORE_GUID = _guid(MANIFEST_TABLE, 'core')
 SETUP_GUID = _guid(MANIFEST_TABLE, 'setup')
+# The package a run-time row names: this installation's own data, in no package
+# file (Aaron 2026-12-28). Registered like a package and never exported.
+UNPACKAGED = 'unpackaged'
+UNPACKAGED_GUID = _guid(MANIFEST_TABLE, UNPACKAGED)
 
 
 def _upper_sql_functions(expr: str | None) -> str | None:
@@ -1037,8 +1041,10 @@ async def make_installer(conn, prefix: str = 'installer') -> str:
   # never vouches for code it has not seen run. The sealed flag of the
   # generating database is not read; every manifest row is written unsealed,
   # on purpose, and only an install's seal phase sets it.
+  # The unpackaged row holds no code to vouch for: it is written as read.
   for row in manifest_rows:
-    row['pub_is_sealed'] = 0
+    if row['key_guid'].upper() != UNPACKAGED_GUID:
+      row['pub_is_sealed'] = 0
   schema = await _read_schema(conn)
 
   # Only the kernel-owned tables are in the installer; a package's tables
@@ -1263,6 +1269,8 @@ async def make_package(conn, name: str = 'kernel') -> None:
   order, as <name>.json.gz — its own manifest row included, since a package
   owns that row. The version comes from the manifest row. The PIPELINE_COLUMNS
   are not exported: install sets them."""
+  if name == UNPACKAGED:
+    raise ValueError('%s is the data of this installation: it is never written to a package file' % UNPACKAGED)
   pkg_guid = _guid(MANIFEST_TABLE, name)
   manifest = await _query_json(
     conn,
@@ -1299,7 +1307,8 @@ async def make_packages(conn) -> None:
   """Export every package in the registry (dbo.service_packages_manifest), one
   <name>.json.gz each, as make_package does."""
   for package in await _query_json(conn, f"SELECT pub_name FROM {_mt()} ORDER BY pub_name FOR JSON PATH"):
-    await make_package(conn, package['pub_name'])
+    if package['pub_name'] != UNPACKAGED:
+      await make_package(conn, package['pub_name'])
 
 
 # =============================================================================
@@ -2057,13 +2066,13 @@ async def _execute_uninstall(conn, pkg: dict, scan: dict) -> None:
 
 
 async def uninstall(conn, pkg_name: str, confirm: bool = False) -> None:
-  if pkg_name == 'kernel':
-    print('Refused: cannot uninstall the kernel package.')
-    return
-
   pkg = await _resolve_package(conn, pkg_name)
   if not pkg:
     print('Package not found: %s' % pkg_name)
+    return
+  # By the row's key, not the name as typed: the database may match a name in any case.
+  if pkg['key_guid'].upper() in (KERNEL_GUID, UNPACKAGED_GUID):
+    print('Refused: cannot uninstall the %s package.' % pkg['pub_name'])
     return
 
   scan = await _scan_owned_rows(conn, pkg['key_guid'])
@@ -2143,14 +2152,14 @@ async def init_admin(conn) -> None:
     await _execute(
       conn,
       f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_organizations')} ([key_guid], [ref_package_guid], [ref_kind_enum_guid], [pub_external_id], [pub_name], [pub_notes])
-         VALUES (?, NULL, ?, ?, ?, NULL)""",
-      (organization_guid, _guid('primitives_enums', 'organization_kind.PERSONAL'), user_guid, record.username)
+         VALUES (?, ?, ?, ?, ?, NULL)""",
+      (organization_guid, UNPACKAGED_GUID, _guid('primitives_enums', 'organization_kind.PERSONAL'), user_guid, record.username)
     )
     await _execute(
       conn,
       f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_accounts_users')} ([key_guid], [ref_package_guid], [ref_kind_enum_guid], [pub_email], [pub_display], [pub_is_enabled], [ref_organization_guid])
-         VALUES (?, NULL, ?, ?, ?, 1, ?)""",
-      (user_guid, _guid('primitives_enums', 'account_kind.INTERACTIVE'), record.username, record.username, organization_guid)
+         VALUES (?, ?, ?, ?, ?, 1, ?)""",
+      (user_guid, UNPACKAGED_GUID, _guid('primitives_enums', 'account_kind.INTERACTIVE'), record.username, record.username, organization_guid)
     )
     # Its membership, as MANAGER, numbered by the sequence as Setup numbers it.
     issued = await _query_json(
@@ -2160,28 +2169,28 @@ async def init_admin(conn) -> None:
     await _execute(
       conn,
       f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_organizations_members')} ([key_guid], [ref_package_guid], [ref_organization_guid], [ref_user_guid], [pub_joined_on], [ref_role_enum_guid], [pub_record_number])
-         VALUES (?, NULL, ?, ?, SYSDATETIMEOFFSET(), ?, ?)""",
-      (str(uuid.uuid4()).upper(), organization_guid, user_guid, _guid('primitives_enums', 'organization_role.MANAGER'), issued['pub_number_to'])
+         VALUES (?, ?, ?, ?, SYSDATETIMEOFFSET(), ?, ?)""",
+      (str(uuid.uuid4()).upper(), UNPACKAGED_GUID, organization_guid, user_guid, _guid('primitives_enums', 'organization_role.MANAGER'), issued['pub_number_to'])
     )
     await _execute(
       conn,
       f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_accounts_identities')} ([key_guid], [ref_package_guid], [ref_user_guid], [ref_provider_enum_guid], [pub_subject], [pub_tenant])
-         VALUES (?, NULL, ?, ?, ?, ?)""",
-      (_guid('system_accounts_identities', 'MICROSOFT.%s' % subject), user_guid, provider_guid, subject, record.tenant_id)
+         VALUES (?, ?, ?, ?, ?, ?)""",
+      (_guid('system_accounts_identities', 'MICROSOFT.%s' % subject), UNPACKAGED_GUID, user_guid, provider_guid, subject, record.tenant_id)
     )
     await _execute(
       conn,
       f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_accounts_roles')} ([key_guid], [ref_package_guid], [ref_user_guid], [ref_role_guid], [ref_granted_context_guid], [pub_granted_on])
-         VALUES (?, NULL, ?, ?, ?, SYSDATETIMEOFFSET())""",
-      (_guid('system_accounts_roles', '%s.ROLE_GLOBAL_ADMIN' % user_guid), user_guid,
+         VALUES (?, ?, ?, ?, ?, SYSDATETIMEOFFSET())""",
+      (_guid('system_accounts_roles', '%s.ROLE_GLOBAL_ADMIN' % user_guid), UNPACKAGED_GUID, user_guid,
        _guid('service_security_roles', 'ROLE_GLOBAL_ADMIN'), context_guid)
     )
     for e in entitlements:
       await _execute(
         conn,
         f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_accounts_entitlements')} ([key_guid], [ref_package_guid], [ref_user_guid], [ref_entitlement_guid], [ref_granted_context_guid], [pub_granted_on])
-           VALUES (?, NULL, ?, ?, ?, SYSDATETIMEOFFSET())""",
-        (_guid('system_accounts_entitlements', '%s.%s' % (user_guid, e['pub_name'])), user_guid, e['key_guid'], context_guid)
+           VALUES (?, ?, ?, ?, ?, SYSDATETIMEOFFSET())""",
+        (_guid('system_accounts_entitlements', '%s.%s' % (user_guid, e['pub_name'])), UNPACKAGED_GUID, user_guid, e['key_guid'], context_guid)
       )
     await _execute(conn, 'COMMIT TRANSACTION')
   except Exception:
