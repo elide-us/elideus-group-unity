@@ -34,12 +34,12 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #   kernel() -> SecurityContext                                     [sync]
 #     The kernel context of this process.
 #
-#   mint(ref_parent_context_guid, ref_actor_guid, ref_principal_guid, channel, pub_sealed)
-#       -> SecurityContext                                          [sync]
+#   mint(ref_parent_context_guid, ref_actor_guid, ref_principal_guid, channel, pub_sealed,
+#        ref_organization_guid) -> SecurityContext                  [sync]
 #     A new context, in memory: key uuid4, parent the given context key (None
 #     for a root), channel the security_channel member NAME (its row key by
-#     formula), host and instance this process's registered row. Nothing is
-#     written.
+#     formula), host and instance this process's registered row, organization
+#     the one the work is done in. Nothing is written.
 #
 #   deny(context, layer, reason, subject) -> None
 #     One denial row under the given context, whose own row is written first
@@ -116,7 +116,7 @@ class KernelSecurityExecutionModule(BaseModule):
       raise RuntimeError("the kernel context is not written")
     return self._kernel
 
-  def mint(self, ref_parent_context_guid: str | None, ref_actor_guid: str, ref_principal_guid: str, channel: str, pub_sealed: bool) -> SecurityContext:
+  def mint(self, ref_parent_context_guid: str | None, ref_actor_guid: str, ref_principal_guid: str, channel: str, pub_sealed: bool, ref_organization_guid: str) -> SecurityContext:
     kernel = self.kernel()
     return SecurityContext(
       key_guid=str(uuid.uuid4()).upper(),
@@ -127,6 +127,7 @@ class KernelSecurityExecutionModule(BaseModule):
       ref_host_guid=kernel.ref_host_guid,
       ref_instance_guid=kernel.ref_instance_guid,
       pub_sealed=pub_sealed,
+      ref_organization_guid=ref_organization_guid,
     )
 
   async def deny(self, context: SecurityContext, layer: str, reason: str, subject: str) -> None:
@@ -187,6 +188,7 @@ class KernelSecurityExecutionModule(BaseModule):
       "ref_host_guid": context.ref_host_guid,
       "ref_instance_guid": context.ref_instance_guid,
       "pub_sealed": context.pub_sealed,
+      "ref_organization_guid": context.ref_organization_guid,
     }, context))
     if affected != 1:
       raise RuntimeError("%s affected %s rows, expected 1" % ("db:system:security:context_create:1", affected))

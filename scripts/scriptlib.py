@@ -2136,13 +2136,32 @@ async def init_admin(conn) -> None:
   )
   context_guid = _guid('system_security_contexts', 'setup')
   user_guid = str(uuid.uuid4()).upper()
+  organization_guid = str(uuid.uuid4()).upper()
   await _execute(conn, 'BEGIN TRANSACTION')
   try:
+    # The account's home organization first: the account row names it.
     await _execute(
       conn,
-      f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_accounts_users')} ([key_guid], [ref_package_guid], [ref_kind_enum_guid], [pub_email], [pub_display], [pub_is_enabled])
-         VALUES (?, NULL, ?, ?, ?, 1)""",
-      (user_guid, _guid('primitives_enums', 'account_kind.INTERACTIVE'), record.username, record.username)
+      f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_organizations')} ([key_guid], [ref_package_guid], [ref_kind_enum_guid], [pub_external_id], [pub_name], [pub_notes])
+         VALUES (?, NULL, ?, ?, ?, NULL)""",
+      (organization_guid, _guid('primitives_enums', 'organization_kind.PERSONAL'), user_guid, record.username)
+    )
+    await _execute(
+      conn,
+      f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_accounts_users')} ([key_guid], [ref_package_guid], [ref_kind_enum_guid], [pub_email], [pub_display], [pub_is_enabled], [ref_organization_guid])
+         VALUES (?, NULL, ?, ?, ?, 1, ?)""",
+      (user_guid, _guid('primitives_enums', 'account_kind.INTERACTIVE'), record.username, record.username, organization_guid)
+    )
+    # Its membership, as MANAGER, numbered by the sequence as Setup numbers it.
+    issued = await _query_json(
+      conn, 'EXEC [dbo].[sequence_next] ?, ?, ?, ?',
+      (_guid('system_audit_sequences', 'organization_membership'), _guid('modules', 'SetupModule'), None, None)
+    )
+    await _execute(
+      conn,
+      f"""INSERT INTO {_qt(MANIFEST_SCHEMA, 'system_organizations_members')} ([key_guid], [ref_package_guid], [ref_organization_guid], [ref_user_guid], [pub_joined_on], [ref_role_enum_guid], [pub_record_number])
+         VALUES (?, NULL, ?, ?, SYSDATETIMEOFFSET(), ?, ?)""",
+      (str(uuid.uuid4()).upper(), organization_guid, user_guid, _guid('primitives_enums', 'organization_role.MANAGER'), issued['pub_number_to'])
     )
     await _execute(
       conn,
@@ -2168,6 +2187,7 @@ async def init_admin(conn) -> None:
   except Exception:
     await _execute(conn, 'IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION')
     raise
+  print('  system_organizations: 1 (PERSONAL), system_organizations_members: 1 (MANAGER)')
   print('  system_accounts_users: 1 (INTERACTIVE, enabled, %s)' % record.username)
   print('  system_accounts_identities: 1 (MICROSOFT)')
   print('  system_accounts_roles: 1 (ROLE_GLOBAL_ADMIN)')

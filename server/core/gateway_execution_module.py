@@ -369,11 +369,11 @@ class GatewayExecutionModule(BaseModule):
     # request: nothing is written. Auth raises CredentialRefused for a bearer
     # that does not prove a live session.
     account = await self._auth.resolve_bearer(credential)
-    return self._kernel_security.mint(None, account, account, SESSION_CHANNEL, True)
+    return self._kernel_security.mint(None, account.ref_user_guid, account.ref_user_guid, SESSION_CHANNEL, True, account.ref_organization_guid)
 
   async def _resolve_access_token(self, credential: str) -> SecurityContext:
     account = await self._auth.resolve_access_token(credential)
-    return self._kernel_security.mint(None, account, account, MCP_SESSION_CHANNEL, True)
+    return self._kernel_security.mint(None, account.ref_user_guid, account.ref_user_guid, MCP_SESSION_CHANNEL, True, account.ref_organization_guid)
 
   def _address(self, name: str) -> RouteRow:
     return self._addresses[name]
@@ -401,10 +401,10 @@ class GatewayExecutionModule(BaseModule):
     # memory, nothing written. A mint that fails raises and stops the seal:
     # no session is supplied instead.
     anonymous = deterministic_guid(self._namespace, "system_accounts_users", ANONYMOUS)
-    self._session = self._kernel_security.mint(None, anonymous, anonymous, SESSION_CHANNEL, True)
+    self._session = self._kernel_security.mint(None, anonymous, anonymous, SESSION_CHANNEL, True, self._kernel.ref_organization_guid)
     logger.info("RPC session context minted")
     # The OAuth channel's own: the same account, on the channel only the gateway names.
-    self._oauth_session = self._kernel_security.mint(None, anonymous, anonymous, OAUTH_SESSION_CHANNEL, True)
+    self._oauth_session = self._kernel_security.mint(None, anonymous, anonymous, OAUTH_SESSION_CHANNEL, True, self._kernel.ref_organization_guid)
     logger.info("OAuth session context minted")
     # A provider that cannot connect raises here and stops the seal.
     await self._providers[DISCORD].connect()

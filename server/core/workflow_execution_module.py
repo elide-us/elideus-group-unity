@@ -215,9 +215,9 @@ class WorkflowExecutionModule(BaseModule):
     if claimed is None:
       return False
     began = time.monotonic()
-    # The run context: the job's actor, the declaring principal. In memory;
-    # nothing is written for it.
-    run = self._security.mint(claimed.ref_context_guid, claimed.ref_actor_guid, claimed.ref_principal_guid, RUN_CHANNEL, True)
+    # The run context: the job's actor, the declaring principal, the
+    # organization it was declared in. In memory; nothing is written for it.
+    run = self._security.mint(claimed.ref_context_guid, claimed.ref_actor_guid, claimed.ref_principal_guid, RUN_CHANNEL, True, claimed.ref_organization_guid)
     error, may_retry = await self._run_steps(run, claimed)
     await self._settle(run, claimed, began, error, may_retry)
     return True

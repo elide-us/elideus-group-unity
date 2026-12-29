@@ -4,7 +4,7 @@ import re
 from fastapi import FastAPI
 
 from server.kernel import BaseModule, InputRefused, SecurityContext
-from .auth_execution_module import AccessToken, AuthExecutionModule, AuthorizationServer, CredentialRefused, ProtectedResource, SessionTokens, SignInPage, SignInStart, FINGERPRINT_LENGTH, NO_IDENTITY, SESSION_SECONDS, require_token
+from .auth_execution_module import AccessToken, AuthExecutionModule, AuthorizationServer, CredentialRefused, ProtectedResource, SessionAccount, SessionTokens, SignInPage, SignInStart, FINGERPRINT_LENGTH, NO_IDENTITY, SESSION_SECONDS, require_token
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
@@ -48,8 +48,8 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #     Both prove themselves by the refresh token, not the bearer. A client
 #     calls them WITHOUT an Authorization header once its bearer has expired:
 #     the gateway refuses a bearer that does not verify before RPC is reached.
-#   resolve_bearer(bearer) -> str
-#     The account key a bearer speaks for. Raises CredentialRefused(reason):
+#   resolve_bearer(bearer) -> SessionAccount
+#     The account a bearer speaks for and the organization of its session. Raises CredentialRefused(reason):
 #     nothing is recorded here, the caller records. The key is for the
 #     server: never for a client, never for a log.
 #   protected_resource, authorization_server, authorize, callback, token
@@ -58,7 +58,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #     sign-in back, with the start token (sign_in_token) from its cookie.
 #     Their inputs are checked by the executor, not here: a bad one is a
 #     recorded refusal the protocol names.
-#   resolve_access_token(token) -> str
+#   resolve_access_token(token) -> SessionAccount
 #     resolve_bearer for the token an MCP client holds. Neither accepts the
 #     other's.
 #
@@ -104,11 +104,11 @@ class AuthOperationsModule(BaseModule):
     self._fingerprint(fingerprint)
     await self._execution.sign_out(context, refresh_token, fingerprint)
 
-  async def resolve_bearer(self, bearer: str) -> str:
+  async def resolve_bearer(self, bearer: str) -> SessionAccount:
     self._bearer(bearer)
     return await self._execution.resolve_bearer(bearer)
 
-  async def resolve_access_token(self, token: str) -> str:
+  async def resolve_access_token(self, token: str) -> SessionAccount:
     self._bearer(token)
     return await self._execution.resolve_access_token(token)
 

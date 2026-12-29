@@ -9,6 +9,7 @@ from server.kernel.environment_variables_module import EnvironmentVariablesModul
 from server.kernel.kernel_enum_module import KernelEnumModule
 from server.kernel.kernel_security_operations_module import KernelSecurityOperationsModule
 from server.helpers import deterministic_guid
+from .organizations_operations_module import OrganizationsOperationsModule
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
@@ -35,8 +36,11 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # One operation, one transaction, writes the account (INTERACTIVE, random
 # key, enabled), its identity link (key by formula over the provider and the
 # subject) and what a new account holds (Aaron 2026-11-14): ROLE_REGISTERED
-# and ENTITLEMENT_PUBLIC, granted under the caller's context. Every row is
-# operational data: no package. A grant row names the context that granted
+# and ENTITLEMENT_PUBLIC, granted under the caller's context. The same
+# transaction writes the account's home organization (kind PERSONAL, its
+# external id the account key, its name the display) and the account's
+# membership of it as MANAGER, numbered by the Organizations component. Every
+# row is operational data: no package. A grant row names the context that granted
 # it, so that context's row is recorded first
 # (KernelSecurityOperationsModule.record); a row write that fails may still
 # have landed, so the grants' foreign key to it decides. A subject that is
@@ -51,12 +55,16 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #     provider is an identity_provider member name; subject is the normalized
 #     subject, a GUID in upper case. The account key goes back to the caller
 #     and is never logged.
+#   organization(context, user_guid) -> str
+#     The account's home organization: where it works when its sign-in names
+#     no other.
 #
 # -- Dependencies ------------------------------------------------------------
 #   DatabaseOperationsModule
 #   EnvironmentVariablesModule (NS_HASH: the keys by formula)
 #   KernelEnumModule (the identity_provider members)
 #   KernelSecurityOperationsModule (record)
+#   OrganizationsOperationsModule (number: the membership's record number)
 # ----------------------------------------------------------------------------
 
 # The enum a provider name is a member of.
@@ -73,6 +81,7 @@ class UsersExecutionModule(BaseModule):
     super().__init__(app)
     self._database: DatabaseOperationsModule | None = None
     self._kernel_security: KernelSecurityOperationsModule | None = None
+    self._organizations: OrganizationsOperationsModule | None = None
     self._namespace: uuid.UUID | None = None
     self._providers: frozenset[str] = frozenset()
 
@@ -90,6 +99,8 @@ class UsersExecutionModule(BaseModule):
       logger.error("Enum %s has no members: every identity provider is refused", PROVIDERS)
     self._kernel_security = self.get_module(KernelSecurityOperationsModule)
     await self._kernel_security.await_ready()
+    self._organizations = self.get_module(OrganizationsOperationsModule)
+    await self._organizations.await_ready()
     self.raise_ready()
 
   async def resolve(self, context: SecurityContext, provider: str, subject: str) -> str | None:
@@ -138,6 +149,11 @@ class UsersExecutionModule(BaseModule):
       "ref_entitlement_grant_guid": deterministic_guid(self._namespace, "system_accounts_entitlements", "%s.%s" % (user_guid, DEFAULT_ENTITLEMENT)),
       "ref_entitlement_guid": deterministic_guid(self._namespace, "service_security_entitlements", DEFAULT_ENTITLEMENT),
       "ref_granted_context_guid": context.key_guid,
+      "ref_organization_guid": str(uuid.uuid4()).upper(),
+      "ref_organization_kind_enum_guid": self._member("organization_kind", "PERSONAL"),
+      "ref_membership_guid": str(uuid.uuid4()).upper(),
+      "ref_member_role_enum_guid": self._member("organization_role", "MANAGER"),
+      "pub_record_number": await self._organizations.number(context),
     }
     try:
       row = await self._database.query(DBRequest("db:system:accounts:identity_first_seen:1", params, context))
@@ -156,6 +172,13 @@ class UsersExecutionModule(BaseModule):
       raise RuntimeError("db:system:accounts:identity_first_seen:1 did not answer with the account it created")
     logger.info("First-seen account created (%s)", provider)
     return user_guid
+
+  async def organization(self, context: SecurityContext, user_guid: str) -> str:
+    row = await self._database.query(DBRequest("db:system:accounts:user_read:1", {"key_guid": user_guid}, context))
+    home = row.get("ref_organization_guid") if isinstance(row, dict) else None
+    if not isinstance(home, str) or not home:
+      raise RuntimeError("db:system:accounts:user_read:1 answered no organization for the account")
+    return home.upper()
 
   def _provider(self, provider: str) -> str:
     # The row key of a member the identity_provider enum had at startup.
@@ -177,6 +200,7 @@ class UsersExecutionModule(BaseModule):
     pass
 
   async def shutdown(self):
+    self._organizations = None
     self._kernel_security = None
     self._providers = frozenset()
     self._namespace = None

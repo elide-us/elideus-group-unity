@@ -19,11 +19,11 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #   kernel() -> SecurityContext                                     [sync]
 #     The kernel context of this process.
 #
-#   mint(ref_parent_context_guid, ref_actor_guid, ref_principal_guid, channel, pub_sealed)
-#       -> SecurityContext                                          [sync]
+#   mint(ref_parent_context_guid, ref_actor_guid, ref_principal_guid, channel, pub_sealed,
+#        ref_organization_guid) -> SecurityContext                  [sync]
 #     A new context (key uuid4) under the parent's key (None for a root),
 #     in memory: nothing is written. channel is a security_channel member
-#     name.
+#     name; the organization is the one the work is done in.
 #
 #   deny(context, layer, reason, subject) -> None
 #     One denial row under that context; the context's own row is written
@@ -54,8 +54,8 @@ class KernelSecurityOperationsModule(BaseModule):
   def kernel(self) -> SecurityContext:
     return self._execution.kernel()
 
-  def mint(self, ref_parent_context_guid: str | None, ref_actor_guid: str, ref_principal_guid: str, channel: str, pub_sealed: bool) -> SecurityContext:
-    return self._execution.mint(ref_parent_context_guid, ref_actor_guid, ref_principal_guid, channel, pub_sealed)
+  def mint(self, ref_parent_context_guid: str | None, ref_actor_guid: str, ref_principal_guid: str, channel: str, pub_sealed: bool, ref_organization_guid: str) -> SecurityContext:
+    return self._execution.mint(ref_parent_context_guid, ref_actor_guid, ref_principal_guid, channel, pub_sealed, ref_organization_guid)
 
   async def deny(self, context: SecurityContext, layer: str, reason: str, subject: str) -> None:
     await self._execution.deny(context, layer, reason, subject)
