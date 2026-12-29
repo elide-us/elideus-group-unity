@@ -43,6 +43,13 @@ AUTHORIZATION = "AUTHORIZATION"
 SERVER_NAME = "TheOracleMCP"
 PROTECTED_RESOURCE = "oauth_protected_resource"
 
+# The MCP library narrates stateless session teardown at INFO on every request
+# ("Terminating session: None"), which is ~most of the log volume and carries
+# nothing: this channel is stateless by design (no session outlives a request).
+# Clamp its logger to WARNING so real problems still surface. Same move as the
+# Discord provider makes on discord.py's loggers.
+MCP_LIBRARY_LOGGERS = ("mcp.server.streamable_http",)
+
 
 class McpResponse(Response):
   # The route's answer is the library's to write on the open connection. The
@@ -73,6 +80,8 @@ class McpGatewayProvider(RpcGatewayProvider):
     address: Callable[[str], RouteRow],
   ):
     super().__init__(dispatch, session, resolve, refuse, body_limit)
+    for name in MCP_LIBRARY_LOGGERS:
+      logging.getLogger(name).setLevel(logging.WARNING)
     self._issuer = issuer
     self._address = address
     self._server = Server(SERVER_NAME, version=DATABASE_VERSION)

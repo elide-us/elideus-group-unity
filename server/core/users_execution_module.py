@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # transaction writes the account's home organization (kind PERSONAL, its
 # external id the account key, its name the display) and the account's
 # membership of it as MANAGER, numbered by the Organizations component. Every
-# row is operational data: no package. A grant row names the context that granted
+# row is operational data: unpackaged. A grant row names the context that granted
 # it, so that context's row is recorded first
 # (KernelSecurityOperationsModule.record); a row write that fails may still
 # have landed, so the grants' foreign key to it decides. A subject that is
