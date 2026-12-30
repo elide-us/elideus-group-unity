@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from server.kernel import BaseModule, SecurityContext, kernel_context
 from server.kernel.database_operations_module import DatabaseOperationsModule, DBRequest
 from server.kernel.environment_variables_module import EnvironmentVariablesModule
-from server.helpers import deterministic_guid
+from server.helpers import deterministic_guid, unpackaged_key
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
@@ -87,7 +87,7 @@ class EntitlementsExecutionModule(BaseModule):
     # Parameter order is the operation's input model order.
     await self._one(context, "db:service:security:entitlement_create:1", {
       "key_guid": key_guid,
-      "ref_package_guid": package_guid,
+      "ref_package_guid": package_guid or unpackaged_key(self._namespace),
       "pub_name": name,
       "pub_display": display,
       "pub_notes": notes,

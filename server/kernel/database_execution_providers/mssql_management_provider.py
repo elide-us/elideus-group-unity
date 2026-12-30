@@ -3,7 +3,7 @@ import logging, re
 from typing import Any
 
 from server.kernel import SecurityContext
-from . import BaseDatabaseTransactionProvider, ComposedDatabaseManagementProvider
+from . import BaseDatabaseTransactionProvider, ComposedDatabaseManagementProvider, EngineStructure
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
@@ -32,6 +32,8 @@ class MssqlManagementProvider(ComposedDatabaseManagementProvider):
         return self._generate_create_missing(**params)
       case "merge_row":
         return self._generate_merge_row(params["schema"], params["table"], params["columns"])
+      case "rebuild":
+        return self._generate_rebuild(**params)
       case _:
         logger.error("Unknown generate target '%s'", target)
         return None
@@ -114,6 +116,86 @@ class MssqlManagementProvider(ComposedDatabaseManagementProvider):
     held = {"%s.%s" % (p["ss_name"], p["sp_name"]) for p in physical_procedures}
     batches += [self._build_procedure_body(p) for p in procedures if "%s.%s" % (p["pub_schema"], p["pub_name"]) not in held]
     return "\nGO\n".join(batches) or None
+
+  def _generate_rebuild(self, tables: list[dict], columns: list[dict], indexes: list[dict], index_columns: list[dict],
+                        constraints: list[dict], constraint_columns: list[dict], structure: EngineStructure) -> str | None:
+    # The rows win (Aaron 2026-12-28): the script that rebuilds every declared
+    # table whose columns the engine holds differently, None when none does. A
+    # table differs by its columns' names, order, type, length or nullability;
+    # an index or a constraint alone is not looked at. Each is copied to
+    # <table>_MIGRATION, dropped, created from its rows, filled back by column
+    # name and given its indexes and constraints again; a column the rows do
+    # not declare is not carried back. The caller runs it whole or not at all.
+    held = {t.name: t for t in structure.tables}
+    by_key = {t["key_guid"]: t for t in tables}
+    # A name from a row becomes statement text: only a name passes.
+    for row in tables + columns + indexes + index_columns + constraints + constraint_columns:
+      for field in ("pub_schema", "pub_name", "dc_referenced_name"):
+        if row.get(field) is not None and not _NAME.fullmatch(row[field]):
+          raise ValueError("not a name: %r" % row[field])
+    declared: dict[str, list[dict]] = {}
+    for c in sorted(columns, key=lambda c: c["pub_ordinal"]):
+      declared.setdefault(c["ref_table_guid"], []).append(c)
+    rebuild = []
+    for t in tables:
+      name, wanted = "%s.%s" % (t["pub_schema"], t["pub_name"]), declared.get(t["key_guid"], [])
+      if name not in held:
+        continue
+      if not wanted:
+        raise ValueError("%s: declared with no column" % name)
+      shape = [(c["pub_name"], c["pt_name"], (c.get("pub_max_length") or c.get("pub_default_length")) if c.get("pub_emits_length") else None, bool(c["pub_is_nullable"])) for c in wanted]
+      if shape != [(c.name, c.type, c.max_length, c.is_nullable) for c in sorted(held[name].columns, key=lambda c: c.position)]:
+        rebuild.append(t)
+    if not rebuild:
+      return None
+    names = {"%s.%s" % (t["pub_schema"], t["pub_name"]) for t in rebuild}
+    keys = {t["key_guid"] for t in rebuild}
+    first, create, fill, last = [], [], [], []
+    # A foreign key that points at a table to be dropped goes first, whoever holds it.
+    for table in structure.tables:
+      for c in table.constraints:
+        if c.kind == "FOREIGN_KEY" and c.referenced_table in names:
+          first.append("ALTER TABLE [%s].[%s] DROP CONSTRAINT [%s];" % (*table.name.split(".", 1), c.name))
+    for t in rebuild:
+      name, wanted = "%s.%s" % (t["pub_schema"], t["pub_name"]), declared[t["key_guid"]]
+      if name + "_MIGRATION" in held:
+        raise ValueError("%s_MIGRATION exists: a copy from an earlier rebuild was left behind" % name)
+      if any(c["pt_name"] == "INT64_IDENTITY" for c in wanted):
+        raise ValueError("%s: a table with an identity column is not rebuilt" % name)
+      here = "[%s].[%s]" % (t["pub_schema"], t["pub_name"])
+      copy = "[%s].[%s_MIGRATION]" % (t["pub_schema"], t["pub_name"])
+      physical = {c.name for c in held[name].columns}
+      kept = ", ".join("[%s]" % c["pub_name"] for c in wanted if c["pub_name"] in physical)
+      gone = sorted(physical - {c["pub_name"] for c in wanted})
+      logger.info("Rebuild: %s%s", name, " (not carried back: %s)" % ", ".join(gone) if gone else "")
+      # What the table holds and no row declares goes with it, by name.
+      stay = {c["pub_name"] for c in constraints if c["ref_table_guid"] == t["key_guid"]} | {i["pub_name"] for i in indexes if i["ref_table_guid"] == t["key_guid"]}
+      lost = sorted(({c.name for c in held[name].constraints} | {i.name for i in held[name].indexes if i.name}) - stay)
+      if lost:
+        logger.warning("Rebuild: %s holds what no row declares, dropped with it: %s", name, ", ".join(lost))
+      first += ["SELECT * INTO %s FROM %s;" % (copy, here), "DROP TABLE %s;" % here]
+      create.append(self._build_create_table(t, columns))
+      if kept:
+        fill.append("INSERT INTO %s (%s) SELECT %s FROM %s;" % (here, kept, kept, copy))
+      fill.append("IF (SELECT COUNT_BIG(*) FROM %s) <> (SELECT COUNT_BIG(*) FROM %s) THROW 50000, N'rebuild: %s does not hold the rows of its copy', 1;" % (here, copy, name))
+      last.append("DROP TABLE %s;" % copy)
+    # Keys before the foreign keys that need them; a foreign key of a table
+    # that stays comes back when the table it points at was rebuilt.
+    again = [self._build_constraint(c, by_key[c["ref_table_guid"]], None, constraint_columns)
+             for c in constraints if c["ref_table_guid"] in keys and c["pe_name"] != "FOREIGN_KEY"]
+    again += [self._build_create_index(i, by_key[i["ref_table_guid"]], index_columns) for i in indexes if i["ref_table_guid"] in keys]
+    for c in constraints:
+      if c["pe_name"] != "FOREIGN_KEY" or not (c["ref_table_guid"] in keys or c.get("ref_referenced_table_guid") in keys):
+        continue
+      referenced = by_key.get(c.get("ref_referenced_table_guid"))
+      if referenced is None or c["ref_table_guid"] not in by_key:
+        raise ValueError("%s: no declared table at one end" % c["pub_name"])
+      # A declared table the engine does not hold yet takes its keys when it is created.
+      if "%s.%s" % (by_key[c["ref_table_guid"]]["pub_schema"], by_key[c["ref_table_guid"]]["pub_name"]) not in held:
+        continue
+      again.append(self._build_constraint(c, by_key[c["ref_table_guid"]], referenced, constraint_columns))
+    # A batch is compiled when it runs: each sees the tables the one before left.
+    return "\nGO\n".join("\n".join(batch) for batch in (first, create, fill, again, last))
 
   def _generate_merge_row(self, schema: str, table: str, columns: list[str]) -> str:
     # One row by its key, one parameter a column in the order given: inserted,

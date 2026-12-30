@@ -4,10 +4,10 @@ from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from server.core.auth_execution_providers.microsoft_identity_provider import MicrosoftIdentityProvider
-from server.helpers import deterministic_guid, discover_classes
+from server.helpers import deterministic_guid, discover_classes, unpackaged_key
 from server.kernel import BaseModule, DATABASE_VERSION, SecurityContext, kernel_context
 from server.kernel.database_execution_module import GraphRows, package_order
-from server.kernel.database_execution_providers import BaseDatabaseManagementWorker, BaseDatabaseTransactionProvider, ComposedDatabaseManagementProvider
+from server.kernel.database_execution_providers import BaseDatabaseManagementWorker, BaseDatabaseTransactionProvider, ComposedDatabaseManagementProvider, EngineQueries
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
@@ -22,7 +22,8 @@ logger = logging.getLogger(__name__.split('.')[-1])
 #
 # The page is the whole site in setup mode. The database step starts with the
 # server; each of the others waits for its button:
-#   1. Database       blank: the installer. Older: the version scripts, in order.
+#   1. Database       blank: the installer. Older: the version scripts, in order,
+#                     then every table rebuilt that differs from its rows (see _conform)
 #   2. Packages       every package file that is not sealed (see _install_packages)
 #   3. Administrator  none yet: the first sign-in becomes it (see _claim_admin)
 #
@@ -186,7 +187,8 @@ class SetupModule(BaseModule):
     reached = await self._read_version()
     if reached != DATABASE_VERSION:
       raise RuntimeError("the database is at %s after the version scripts, this build needs %s" % (reached, DATABASE_VERSION))
-    return "The database is at %s." % reached if reached == version else "Upgraded the database from %s to %s." % (version, reached)
+    rebuilt = " Rebuilt the tables that differed from their rows." if await self._conform() else ""
+    return ("The database is at %s." % reached if reached == version else "Upgraded the database from %s to %s." % (version, reached)) + rebuilt
 
   async def _install_packages(self) -> str:
     # Every package file of the release, none named here. The order is worked
@@ -220,7 +222,8 @@ class SetupModule(BaseModule):
       return "The packages are installed. Nothing written."
     for name in install:
       await self._install_package(files[name])
-    return "Installed the packages: %s." % ", ".join("%s %s" % (name, files[name]["version"]) for name in install)
+    rebuilt = " Rebuilt the tables that differed from their rows." if await self._conform() else ""
+    return "Installed the packages: %s.%s" % (", ".join("%s %s" % (name, files[name]["version"]) for name in install), rebuilt)
 
   async def _install_package(self, package: dict) -> None:
     # As the REPL's install: registered unsealed, the rows whose table exists,
@@ -276,6 +279,45 @@ class SetupModule(BaseModule):
     if script is not None:
       logger.info("Setup: created what was declared and missing (%d batches)", await self._worker.run(self._context, script))
 
+  async def _conform(self) -> bool:
+    # The rows win (Aaron 2026-12-28): a declared table whose columns the
+    # database holds in another order, type, length or nullability is rebuilt
+    # from its rows, all of them in one transaction. A version script only
+    # writes the rows and fills what is new; the shape is made here. Read
+    # again afterwards: a table that still differs fails the step.
+    script = await self._rebuild()
+    if script is None:
+      return False
+    logger.info("Setup: rebuilt the tables that differed from their rows (%d batches)", await self._worker.run(self._context, script))
+    if await self._rebuild() is not None:
+      raise RuntimeError("tables still differ from their rows after the rebuild")
+    return True
+
+  async def _rebuild(self) -> str | None:
+    # The engine's own report of its tables, by the reads the live reflection uses.
+    reads = {
+      "types": "db:contracts:primitives:type_read_all:1",
+      "tables": "db:contracts:db:physical_table_read_all:1",
+      "columns": "db:contracts:db:physical_column_read_all:1",
+      "indexes": "db:contracts:db:physical_index_read_all:1",
+      "index_columns": "db:contracts:db:physical_index_column_read_all:1",
+      "constraints": "db:contracts:db:physical_constraint_read_all:1",
+      "key_columns": "db:contracts:db:physical_key_column_read_all:1",
+      "reference_columns": "db:contracts:db:physical_reference_column_read_all:1",
+      "procedures": "db:contracts:db:physical_procedure_read_all:1",
+    }
+    structure = await self._provider.reflect(EngineQueries(**{name: self._queries[op] for name, op in reads.items()}), self._context.key_guid)
+    return await self._management.generate(
+      self._context, "rebuild",
+      tables=await self._query("db:contracts:db:table_read_all:1", None) or [],
+      columns=await self._query("db:contracts:db:column_read_all:1", None) or [],
+      indexes=await self._query("db:contracts:db:index_read_all:1", None) or [],
+      index_columns=await self._query("db:contracts:db:index_column_read_all:1", None) or [],
+      constraints=await self._query("db:contracts:db:constraint_read_all:1", None) or [],
+      constraint_columns=await self._query("db:contracts:db:constraint_column_read_all:1", None) or [],
+      structure=structure,
+    )
+
   async def _tables(self, operation: str) -> set[str]:
     return {"%s.%s" % (row["ss_name"], row["st_name"]) for row in await self._query(operation, None) or []}
 
@@ -291,7 +333,7 @@ class SetupModule(BaseModule):
 
   async def _claim_admin(self, code: str | None, error: str | None, nonce: str) -> str:
     # What the REPL's init admin writes, with its keys, under the setup context
-    # and with no package on any row: the account, its home organization and
+    # and unpackaged on every row: the account, its home organization and
     # its membership of it as MANAGER, its identity, the role and one grant of
     # every entitlement.
     if error or not code:
@@ -336,7 +378,7 @@ class SetupModule(BaseModule):
     # No operation grants them all at once, so the rest follow one by one: a failure leaves fewer grants, never more.
     missed = [entitlement["pub_name"] for entitlement in entitlements[1:] if await self._provider.execute(
       self._queries["db:system:accounts:entitlement_grant:1"],
-      (self._key("system_accounts_entitlements", "%s.%s" % (user, entitlement["pub_name"])), None, user, entitlement["key_guid"], granted),
+      (self._key("system_accounts_entitlements", "%s.%s" % (user, entitlement["pub_name"])), unpackaged_key(self._namespace), user, entitlement["key_guid"], granted),
       self._context.key_guid) != 1]
     if missed:
       raise RuntimeError("the administrator is in place without %s: grant them by hand" % ", ".join(missed))

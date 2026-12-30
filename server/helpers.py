@@ -16,6 +16,12 @@ def instance_key(namespace: uuid.UUID, hostname: str) -> str:
   return deterministic_guid(namespace, 'service_host_instances', '%s.%d' % (hostname, os.getpid()))
 
 # Use Case: module_name to ClassName
+# Use Case: the package a row names when it is this installation's own data
+# and belongs in no package file (Aaron 2026-12-28): never NULL, never
+# exported. One row of the manifest, by formula like every other package.
+def unpackaged_key(namespace: uuid.UUID) -> str:
+  return deterministic_guid(namespace, 'service_packages_manifest', 'unpackaged')
+
 def snake_to_pascal(name: str) -> str:
   """Convert snake_case to PascalCase."""
   return "".join(part.capitalize() for part in name.split("_"))
