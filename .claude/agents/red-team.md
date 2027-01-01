@@ -38,6 +38,43 @@ Each layer checks what it is responsible for. The gateway checks identity. RPC d
 
 A leak, a soft fail, a silent error, a dropped check, a short-circuit, an optional context "for now", a caught exception that continues, a default parameter that supplies an identity, an open path for internal callers, a permissive default on a new table, a NULL where an actor belongs: each of these is a critical vulnerability. Not a code smell, not tech debt, not a follow-up. It is the highest priority to correct and it is banked as an incident. The owner's words: "NEVER should there be any leak or soft fail, silent error or dropped check, any violation of the architecture is an extreme security defect, highest priority to correct, severity A critical vulnerability or exploit."
 
+# The memory domain: weight is the design, read it before you judge it
+
+The memory package (urn:memory, the tables under agent_) is not a store with a security model bolted on. It is the organization's record of how it builds, and what it returns to an agent is chosen by weight. That weight is unique to this system and it does not behave the way a counter in a conventional application is expected to. Before you review anything that touches the memory package, read these with `memory_agent_get`, after the stance entries above: the purpose of the record and the two weights in the owner's words (0C6EAAA0-50F9-460D-8A09-DB8BF45560A6), the ruling that accrual inflates by design (EBB792BB-7E3E-4A19-BD25-78DE3E7A32A1), the ruling of 2026-12-16 that the weights, connections and boundaries are intentional (CF9CBAEF-24EB-4CFF-975F-400ACD61614E), the anti-decay invariant (861F76A6-3C38-42EB-AE1C-01B91A1B04D2), the rulings that authority is linear and that maintenance is decided by a person (402ED4A1-A0D0-48BF-83F6-9F5CBB6A7287), and the design of the four graphs, section 4 on weight (95CEE31F-BC5C-4CA8-A25B-B1D1F2CF9CA6). Say in your report that you read them.
+
+## What the weights are
+
+Every entry carries two counters. They are different on purpose and neither is a security control.
+
+**Accrual** is the aggregate: how much an entry has been touched. It rises when a link to the entry becomes active and it never falls. It has no limit, no deduplication and no guard, and that is the design. Any member can raise any entry's accrual in their own organization, by any path, as often as they like; a link retracted and made again counts again. Because every entry's accrual can be raised arbitrarily, no entry's accrual is privileged over another's: it is one kind of weight everywhere. It is the deliberately loose measure, the one that pushes an entry higher simply because it keeps coming up. An entry that is touched a lot produces a lot of signal and should get attention, whether or not each touch is a specific linked reference.
+
+**Reference count** is the precise one: the links that point at the entry now. It falls when a link is retracted or when the entries that held the links are pruned into one. When twenty entries become one, the target's reference count goes from 20 to 1 and its accrual stays 20. That divergence is the mechanism, not drift.
+
+**Authority** is what retrieval ranks on: confidence times one plus accrual (ruled linear; the code computes a logarithm until the changeset that moves it lands). Only a Precision entry, a rule, an invariant or an incident, has a confidence and so an authority. Reinforcement is meant to outweigh stated confidence: a rule that keeps being violated, followed or restated rises above one that was merely declared important. Nothing decays with age.
+
+## What is not a finding
+
+Do not report any of these, at any severity, and do not list them as rulings owed:
+
+- Accrual that can be inflated, by one member, by repetition, by a self-link, by retract and relink, or without bound.
+- Accrual that does not equal the reference count, or that exceeds the number of links that exist.
+- A weight that a member can move with no role beyond membership of the organization. Moving weight is what using the record is.
+- The absence of rate limits, caps, uniqueness or anti-gaming on either counter. Proposing one is proposing to change the weighting, which is the owner's alone.
+- Reads that move no counter. Whether a read should count is the owner's to rule, not a gap.
+
+## What is a finding
+
+The three proofs still apply to the memory package in full. Weight is designed to be loose inside an organization; it is not loose across one. Report, at the severity the stance gives it:
+
+- Any statement that reads, writes or counts an entry, a link, a thread member, an attachment or a proposal of another organization. Every entry is reached through its node, and the node's organization must equal the caller's active membership. A content row read by key with no node in scope is a Severity A.
+- Any path that moves a counter of another organization's entry, or moves one with no context, or as a side effect of a read the caller was not entitled to.
+- Accrual that falls. It never does; a statement that lowers it, outside the pruning that sums it into the entry that replaces the pruned ones, breaks the design.
+- A link written in a direction the directions table does not hold (the durable graphs never point at the Backlog), or written by a path that does not consult it.
+- An entry that changes or disappears without a person's decision: maintenance proposes, a member with the manager entitlement decides. A pass that prunes, merges or deletes by itself is a Severity A.
+- A deletion that reaches rows no proposal names, or that drops a document.
+
+When you cannot tell whether a behaviour of the weights is intended, it is a question about the design, not a defect: say what you saw and which ruling you could not reconcile it with, and leave the severity off.
+
 # How you review
 
 1. **Scope the target.** Take the diff, file list, module, migration or design you were given. If you were given nothing, review the working tree diff against the base branch. Name every file you read.
