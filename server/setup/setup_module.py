@@ -7,7 +7,7 @@ from server.core.auth_execution_providers.microsoft_identity_provider import Mic
 from server.helpers import deterministic_guid, discover_classes, unpackaged_key
 from server.kernel import BaseModule, DATABASE_VERSION, SecurityContext, kernel_context
 from server.kernel.database_execution_module import GraphRows, package_order
-from server.kernel.database_execution_providers import BaseDatabaseManagementWorker, BaseDatabaseTransactionProvider, ComposedDatabaseManagementProvider, EngineQueries
+from server.kernel.database_execution_providers import BaseDatabaseManagementWorker, BaseDatabaseTransactionProvider, ComposedDatabaseManagementProvider, EngineQueries, EngineStructure
 
 logger = logging.getLogger(__name__.split('.')[-1])
 
@@ -17,15 +17,21 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # Runs instead of the application while SETUP_ENABLED=1: the lifespan opens
 # it, no module is loaded and nothing seals. There may be no database to read,
 # so it stands on no other module and takes what it needs from migrations/ in
-# the image: the installer, the version scripts, the package files, and the
-# query texts in kernel.json.gz and core.json.gz, the packages they come from.
+# the image: the installer, the package files, and the query texts in
+# kernel.json.gz and core.json.gz, the packages they come from.
 #
 # The page is the whole site in setup mode. The database step starts with the
 # server; each of the others waits for its button:
-#   1. Database       blank: the installer. Older: the version scripts, in order,
-#                     then every table rebuilt that differs from its rows (see _conform)
-#   2. Packages       every package file that is not sealed (see _install_packages)
+#   1. Database       blank: the installer, the one script this module runs.
+#                     Installed: nothing is written
+#   2. Packages       every package file newer than what is installed; after each,
+#                     the schema is brought to its rows (see _install_packages, _conform).
+#                     A graph row is written as the file has it; a data row only
+#                     when the database lacks it
 #   3. Administrator  none yet: the first sign-in becomes it (see _claim_admin)
+#
+# It is the REPL's tooling, automated: install, rebuild and init admin do the
+# same by hand, and neither does what the other does not.
 #
 # The administrator's sign-in is the person's, in their browser: the page's
 # button goes to Microsoft, and Microsoft sends the browser back here with a
@@ -39,7 +45,6 @@ logger = logging.getLogger(__name__.split('.')[-1])
 # ----------------------------------------------------------------------------
 
 MIGRATIONS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "migrations")
-VERSION_SCRIPT = re.compile(r"v(\d+\.\d+\.\d+)([a-z]?)_\w+\.sql")
 ADMINISTRATOR_ROLE = "ROLE_GLOBAL_ADMIN"
 # Where a package is registered and where its needs are rows.
 MANIFEST_SCHEMA, MANIFEST_TABLE, DEPENDENCIES_TABLE = "dbo", "service_packages_manifest", "service_packages_dependencies"
@@ -182,13 +187,8 @@ class SetupModule(BaseModule):
       return "Installed the database at %s." % await self._read_version()
     if _version(version) > _version(DATABASE_VERSION):
       raise RuntimeError("the database is at %s, newer than this build (%s)" % (version, DATABASE_VERSION))
-    for path in self._upgrade_scripts(version):
-      await self._apply(path)
-    reached = await self._read_version()
-    if reached != DATABASE_VERSION:
-      raise RuntimeError("the database is at %s after the version scripts, this build needs %s" % (reached, DATABASE_VERSION))
-    rebuilt = " Rebuilt the tables that differed from their rows." if await self._conform() else ""
-    return ("The database is at %s." % reached if reached == version else "Upgraded the database from %s to %s." % (version, reached)) + rebuilt
+    # An installed database is upgraded by its packages, in the next step. No script runs against it.
+    return "The database is at %s. Nothing written." % version
 
   async def _install_packages(self) -> str:
     # Every package file of the release, none named here. The order is worked
@@ -199,9 +199,10 @@ class SetupModule(BaseModule):
       with gzip.open(path, "rt", encoding="utf-8") as f:
         package = json.load(f)
       files[package["package"]] = package
-    manifest = await self._query("db:service:packages:manifest_read_all:1", None) or []
-    sealed = {row["pub_name"] for row in manifest if row["pub_is_sealed"]}
-    names = {row["key_guid"].upper(): row["pub_name"] for row in manifest} | {self._key(MANIFEST_TABLE, name): name for name in files}
+    manifest = {row["pub_name"]: row for row in await self._query("db:service:packages:manifest_read_all:1", None) or []}
+    # pub_is_sealed on a manifest row says one thing: that package's install ran to its end.
+    finished = {name for name, row in manifest.items() if row["pub_is_sealed"]}
+    names = {row["key_guid"].upper(): name for name, row in manifest.items()} | {self._key(MANIFEST_TABLE, name): name for name in files}
     needs = {(row["ref_package_guid"].upper(), row["ref_dependency_guid"].upper()) for row in await self._query("db:service:packages:dependency_read_all:1", None) or []}
     # A file's rows carry no owner: the one that needs is the file's own package.
     needs |= {(self._key(MANIFEST_TABLE, name), row["data"]["ref_dependency_guid"].upper())
@@ -213,35 +214,155 @@ class SetupModule(BaseModule):
     empty = {name: [] for name in GraphRows.model_fields}
     order = package_order(GraphRows(**{**empty, "packages": [{"key_guid": key, "pub_name": name} for key, name in names.items()],
                                        "package_dependencies": [{"ref_package_guid": package, "ref_dependency_guid": dependency} for package, dependency in sorted(needs)]}))
-    install = [name for name in order if name in files and name not in sealed]
+    # A package installs when it is not installed, when its install never ran
+    # to its end, or when its file is newer than what is installed. An older
+    # file is named and left.
+    install = [name for name in order if name in files and (name not in finished or _version(files[name]["version"]) > _version(manifest[name]["pub_version"]))]
+    older = [name for name in order if name in files and name in finished and _version(files[name]["version"]) < _version(manifest[name]["pub_version"])]
     for name in install:
       for dependency in sorted(names[d] for package, d in needs if package == order[name]):
-        if dependency not in sealed and dependency not in install:
-          raise RuntimeError("%s needs %s, which is not sealed and has no file" % (name, dependency))
-    if not install:
-      return "The packages are installed. Nothing written."
+        if dependency not in finished and dependency not in install:
+          raise RuntimeError("%s needs %s, which is not installed and has no file" % (name, dependency))
+    # The tables whose rows are package data, as the release's own files list them.
+    declared = {row["data"]["key_guid"].upper(): "%s.%s" % (row["data"]["pub_schema"], row["data"]["pub_name"])
+                for package in files.values() for row in package["rows"] if row["table"] == "db_tables"}
+    exported = {declared[row["data"]["ref_table_guid"].upper()] for package in files.values() for row in package["rows"]
+                if row["table"] == "service_packages_tables" and row["data"]["ref_table_guid"].upper() in declared}
+    said: list[str] = []
     for name in install:
-      await self._install_package(files[name])
-    rebuilt = " Rebuilt the tables that differed from their rows." if await self._conform() else ""
-    return "Installed the packages: %s.%s" % (", ".join("%s %s" % (name, files[name]["version"]) for name in install), rebuilt)
+      said += await self._install_package(files[name], manifest.get(name), exported)
+    # The kernel's install wrote the database's version: the packages bring the database to the build, nothing else does.
+    reached = await self._read_version()
+    if reached != DATABASE_VERSION:
+      raise RuntimeError("the database is at %s after the packages, this build needs %s" % (reached, DATABASE_VERSION))
+    text = "Installed the packages: %s." % ", ".join("%s %s" % (name, files[name]["version"]) for name in install) if install else "The packages are installed. Nothing written."
+    if older:
+      text += " Left as installed, the file is older: %s." % ", ".join("%s %s" % (name, files[name]["version"]) for name in older)
+    return " ".join([text] + list(dict.fromkeys(said)))
 
-  async def _install_package(self, package: dict) -> None:
-    # As the REPL's install: registered unsealed, the rows whose table exists,
-    # what is declared and missing, the rest, the seal. One statement a row and
-    # no transaction: a failure leaves the package unsealed, and the next press
-    # merges it again by key.
+  async def _install_package(self, package: dict, installed: dict | None, exported: set[str]) -> list[str]:
+    # As the REPL's install: registered as not finished, every row whose table
+    # exists, what the file no longer holds removed, the schema brought to
+    # the rows, the rows that were cut short or had no table, the finish. One
+    # statement a row and no transaction: a failure leaves the package not
+    # finished, and the next press merges it again by key.
     name, rows = package["package"], package["rows"]
     key = self._key(MANIFEST_TABLE, name)
     logger.info("Setup: installing %s %s, %d rows", name, package["version"], len(rows))
-    await self._merge(MANIFEST_SCHEMA, MANIFEST_TABLE, {"key_guid": key, "ref_package_guid": key, "pub_name": name,
-                                                        "pub_version": package["version"], "pub_last_version": None, "pub_is_sealed": 0})
-    physical = await self._tables("db:contracts:db:physical_table_list:1")
-    await self._merge_rows([row for row in rows if "%s.%s" % (row["schema"], row["table"]) in physical], key)
-    await self._materialize()
-    await self._merge_rows([row for row in rows if "%s.%s" % (row["schema"], row["table"]) not in physical], key)
+    entry = {"key_guid": key, "ref_package_guid": key, "pub_name": name, "pub_version": package["version"], "pub_is_sealed": 0}
+    # The version replaced stays on the row. An install taken up again leaves what its first try wrote there.
+    if installed is None:
+      entry["pub_last_version"] = None
+    elif installed["pub_is_sealed"]:
+      entry["pub_last_version"] = installed["pub_version"]
+    await self._merge(MANIFEST_SCHEMA, MANIFEST_TABLE, entry)
+    await self._park(package, key)
+    # A graph row goes in with the columns its table holds now, so what refers
+    # to it finds it and every place is back before the schema is read; cut
+    # short, or with no table yet, it goes in whole once the schema has
+    # followed. A data row is written once, whole, when its table can take it.
+    held = await self._columns()
+    now, later = [], []
+    for row in rows:
+      columns = held.get("%s.%s" % (row["schema"], row["table"]))
+      if columns is not None and set(row["data"]) <= columns:
+        now.append(row)
+        continue
+      later.append(row)
+      if columns is not None and row["schema"] == "etg":
+        now.append({**row, "data": {column: value for column, value in row["data"].items() if column in columns}})
+    await self._merge_rows(now, key)
+    said = await self._conform(await self._remove(package, key, exported))
+    await self._merge_rows(later, key)
+    if name == "kernel":
+      # The install's own record, as its manifest row is: what stands on the
+      # kernel takes its version. unpackaged, this installation's own data
+      # with no file, and the database itself (Aaron 2027-01-01).
+      await self._merge(MANIFEST_SCHEMA, MANIFEST_TABLE, {"key_guid": unpackaged_key(self._namespace), "pub_version": package["version"]})
+      await self._merge("dbo", "service_system_configuration", {"key_guid": self._key("service_system_configuration", "database_version"), "pub_value": package["version"]})
     if await self._provider.execute(self._queries["db:service:packages:manifest_seal:1"], (key,), self._context.key_guid) != 1:
-      raise RuntimeError("%s was not sealed" % name)
-    logger.info("Setup: %s %s sealed", name, package["version"])
+      raise RuntimeError("the install of %s could not be marked finished" % name)
+    logger.info("Setup: %s %s installed", name, package["version"])
+    return said
+
+  async def _park(self, package: dict, key: str) -> None:
+    # A row-by-row merge cannot pass through a reorder: for a moment two rows
+    # would hold one place. Every place this package holds under a unique
+    # constraint of a graph table steps aside first, above every place the
+    # table holds and the file gives; the merge puts back each one the file
+    # still has and _remove takes the rest. A place is a whole number the
+    # file gives, never below zero. The constraints are read from the rows;
+    # none is named here.
+    places: dict[tuple[str, str, str], list[int]] = {}
+    for row in package["rows"]:
+      for column, value in row["data"].items():
+        if type(value) is int:
+          places.setdefault((row["schema"], row["table"], column), []).append(value)
+    tables = {table["key_guid"]: table for table in await self._query("db:contracts:db:table_read_all:1", None) or []}
+    unique = {constraint["key_guid"]: tables.get(constraint["ref_table_guid"])
+              for constraint in await self._query("db:contracts:db:constraint_read_all:1", None) or [] if constraint["pe_name"] == "UNIQUE"}
+    owned = await self._tables("db:contracts:db:physical_table_list_with_package_column:1")
+    parked: set[tuple[str, str, str]] = set()
+    for column in await self._query("db:contracts:db:constraint_column_read_all:1", None) or []:
+      table = unique.get(column["ref_constraint_guid"])
+      if table is None or table["pub_schema"] != "etg":
+        continue
+      place = (table["pub_schema"], table["pub_name"], column["pub_name"])
+      given = places.get(place)
+      if place in parked or not given or min(given) < 0 or "%s.%s" % place[:2] not in owned:
+        continue
+      parked.add(place)
+      text = await self._management.generate(self._context, "park", schema=place[0], table=place[1], column=place[2])
+      if await self._provider.execute(text, (max(given), key, max(given)), self._context.key_guid) < 0:
+        raise RuntimeError("%s.%s: the places in %s could not be set aside" % place)
+
+  async def _remove(self, package: dict, key: str, exported: set[str]) -> dict[str, list[dict]]:
+    # An install over an older version leaves the package's graph rows equal
+    # to its file: a row the package owns in a graph table and the file no
+    # longer holds goes, what refers before what is referred to. Only the
+    # graph: a row in a data table may be the installation's own by now, and
+    # stays. Answers the table and procedure declarations that went.
+    kept: dict[str, set[str]] = {}
+    for row in package["rows"]:
+      kept.setdefault("%s.%s" % (row["schema"], row["table"]), set()).add(row["data"]["key_guid"].upper())
+    tables = await self._query("db:contracts:db:table_read_all:1", None) or []
+    procedures = await self._query("db:contracts:db:procedure_read_all:1", None) or []
+    owned = await self._tables("db:contracts:db:physical_table_list_with_package_column:1")
+    named = {table["key_guid"]: "%s.%s" % (table["pub_schema"], table["pub_name"]) for table in tables}
+    refers: dict[str, set[str]] = {}
+    for constraint in await self._query("db:contracts:db:constraint_read_all:1", None) or []:
+      if constraint["pe_name"] == "FOREIGN_KEY" and constraint["ref_table_guid"] in named and constraint.get("ref_referenced_table_guid") in named:
+        refers.setdefault(named[constraint["ref_table_guid"]], set()).add(named[constraint["ref_referenced_table_guid"]])
+    depth: dict[str, int] = {}
+
+    def place(name: str, path: tuple[str, ...]) -> int:
+      if name not in depth:
+        depth[name] = 1 + max((place(other, path + (name,)) for other in sorted(refers.get(name, ())) if other != name and other not in path), default=0)
+      return depth[name]
+
+    gone: set[str] = set()
+    for name in sorted((table for table in exported if table.startswith("etg.") and table in owned), key=lambda table: (-place(table, ()), table)):
+      schema, table = name.split(".", 1)
+      text = await self._management.generate(self._context, "owned_keys", schema=schema, table=table)
+      stale = [row["key_guid"].upper() for row in await self._provider.query(text, (key,), self._context.key_guid) or []
+               if row["key_guid"].upper() not in kept.get(name, set())]
+      if not stale:
+        continue
+      text = await self._management.generate(self._context, "delete_row", schema=schema, table=table)
+      for row in stale:
+        if await self._provider.execute(text, (row,), self._context.key_guid) < 0:
+          raise RuntimeError("%s did not give up the row %s" % (name, row))
+      gone.update(stale)
+      logger.info("Setup: %s no longer holds %d row(s) of %s: removed", package["package"], len(stale), name)
+    return {"tables": [table for table in tables if table["key_guid"].upper() in gone],
+            "procedures": [procedure for procedure in procedures if procedure["key_guid"].upper() in gone]}
+
+  async def _columns(self) -> dict[str, set[str]]:
+    # The columns each table holds, as the engine reports them.
+    held: dict[str, set[str]] = {}
+    for row in await self._query("db:contracts:db:physical_column_read_all:1", None) or []:
+      held.setdefault("%s.%s" % (row["ss_name"], row["st_name"]), set()).add(row["sc_name"])
+    return held
 
   async def _merge_rows(self, rows: list, package: str) -> None:
     if not rows:
@@ -252,12 +373,23 @@ class SetupModule(BaseModule):
       data = dict(row["data"])
       if "%s.%s" % (row["schema"], row["table"]) in owned:
         data.setdefault("ref_package_guid", package)
-      await self._merge(row["schema"], row["table"], data)
+      # A graph row is the package's and is written as the file has it. A data
+      # row is the installation's once it is there: a package brings one that
+      # is missing and never writes over one (Aaron 2027-01-01).
+      if row["schema"] == "etg":
+        await self._merge(row["schema"], row["table"], data)
+      else:
+        await self._insert(row["schema"], row["table"], data)
 
   async def _merge(self, schema: str, table: str, data: dict) -> None:
     # The statement is the management provider's; setup holds no query text.
     text = await self._management.generate(self._context, "merge_row", schema=schema, table=table, columns=list(data))
     if await self._provider.execute(text, tuple(data.values()), self._context.key_guid) != 1:
+      raise RuntimeError("%s.%s did not take the row %s" % (schema, table, data.get("key_guid")))
+
+  async def _insert(self, schema: str, table: str, data: dict) -> None:
+    text = await self._management.generate(self._context, "insert_row", schema=schema, table=table, columns=list(data))
+    if await self._provider.execute(text, tuple(data.values()), self._context.key_guid) not in (0, 1):
       raise RuntimeError("%s.%s did not take the row %s" % (schema, table, data.get("key_guid")))
 
   async def _materialize(self) -> None:
@@ -279,22 +411,43 @@ class SetupModule(BaseModule):
     if script is not None:
       logger.info("Setup: created what was declared and missing (%d batches)", await self._worker.run(self._context, script))
 
-  async def _conform(self) -> bool:
-    # The rows win (Aaron 2026-12-28): a declared table whose columns the
-    # database holds in another order, type, length or nullability is rebuilt
-    # from its rows, all of them in one transaction. A version script only
-    # writes the rows and fills what is new; the shape is made here. Read
-    # again afterwards: a table that still differs fails the step.
-    script = await self._rebuild()
-    if script is None:
-      return False
-    logger.info("Setup: rebuilt the tables that differed from their rows (%d batches)", await self._worker.run(self._context, script))
-    if await self._rebuild() is not None:
-      raise RuntimeError("tables still differ from their rows after the rebuild")
-    return True
+  async def _conform(self, removed: dict[str, list[dict]]) -> list[str]:
+    # The schema follows the rows (the rows win, Aaron 2026-12-28). What the
+    # rows declare and the engine lacks is created. A declared table the
+    # engine holds with other columns, indexes or constraints is rebuilt from
+    # its rows, its data carried over by column name, all of them in one
+    # transaction; read again afterwards, a table that still differs fails
+    # the step. A procedure is brought to its row. What the rows no longer
+    # declare goes, a table only when it is empty. populate is the same
+    # comparison the other way. Answers what the page says of it.
+    said: list[str] = []
+    await self._materialize()
+    script = await self._rebuild(await self._structure())
+    if script is not None:
+      logger.info("Setup: rebuilt the tables that differed from their rows (%d batches)", await self._worker.run(self._context, script))
+      if await self._rebuild(await self._structure()) is not None:
+        raise RuntimeError("tables still differ from their rows after the rebuild")
+      said.append("Rebuilt the tables that differed from their rows.")
+    structure = await self._structure()
+    script = await self._management.generate(self._context, "procedures", structure=structure,
+                                             procedures=await self._query("db:contracts:db:procedure_read_all:1", None) or [])
+    if script is not None:
+      logger.info("Setup: brought the procedures to their rows (%d batches)", await self._worker.run(self._context, script))
+    held = {table.name for table in structure.tables} | {procedure.name for procedure in structure.procedures}
+    tables = [table for table in removed["tables"] if "%s.%s" % (table["pub_schema"], table["pub_name"]) in held]
+    procedures = [procedure for procedure in removed["procedures"] if "%s.%s" % (procedure["pub_schema"], procedure["pub_name"]) in held]
+    script = await self._management.generate(self._context, "drop_removed", tables=tables, procedures=procedures)
+    if script is not None:
+      logger.info("Setup: dropped what the rows no longer declare (%d batches)", await self._worker.run(self._context, script))
+      physical = await self._tables("db:contracts:db:physical_table_list:1")
+      left = sorted(name for name in ("%s.%s" % (table["pub_schema"], table["pub_name"]) for table in tables) if name in physical)
+      if left:
+        logger.warning("Setup: no longer declared and not empty, left in place: %s", ", ".join(left))
+        said.append("No longer declared and not empty, left in place: %s." % ", ".join(left))
+    return said
 
-  async def _rebuild(self) -> str | None:
-    # The engine's own report of its tables, by the reads the live reflection uses.
+  async def _structure(self) -> EngineStructure:
+    # The engine's own report of its tables and procedures, by the reads the live reflection uses.
     reads = {
       "types": "db:contracts:primitives:type_read_all:1",
       "tables": "db:contracts:db:physical_table_read_all:1",
@@ -306,7 +459,9 @@ class SetupModule(BaseModule):
       "reference_columns": "db:contracts:db:physical_reference_column_read_all:1",
       "procedures": "db:contracts:db:physical_procedure_read_all:1",
     }
-    structure = await self._provider.reflect(EngineQueries(**{name: self._queries[op] for name, op in reads.items()}), self._context.key_guid)
+    return await self._provider.reflect(EngineQueries(**{name: self._queries[op] for name, op in reads.items()}), self._context.key_guid)
+
+  async def _rebuild(self, structure: EngineStructure) -> str | None:
     return await self._management.generate(
       self._context, "rebuild",
       tables=await self._query("db:contracts:db:table_read_all:1", None) or [],
@@ -441,15 +596,8 @@ class SetupModule(BaseModule):
       raise RuntimeError("the database has tables and no database_version")
     return row["pub_value"]
 
-  def _upgrade_scripts(self, version: str) -> list[str]:
-    found = []
-    for path in glob.glob(os.path.join(MIGRATIONS, "**", "v*.sql"), recursive=True):
-      match = VERSION_SCRIPT.fullmatch(os.path.basename(path))
-      if match and _version(version) < _version(match[1]) <= _version(DATABASE_VERSION):
-        found.append((_version(match[1]), match[2], path))
-    return [path for _, _, path in sorted(found)]
-
   async def _apply(self, path: str) -> None:
+    # The installer, into a blank database. No other script is run from here.
     with open(path, encoding="utf-8") as f:
       script = f.read()
     batches = await self._worker.run(self._context, script)

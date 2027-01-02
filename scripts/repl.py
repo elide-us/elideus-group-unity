@@ -1,7 +1,7 @@
 from __future__ import annotations
 import asyncio
 
-from scriptlib import connect, make_installer, install, list_packages, uninstall, make_package, make_packages, make_requirements, make_bindings, populate, init_admin, login
+from scriptlib import connect, make_installer, install, rebuild, list_packages, uninstall, make_package, make_packages, make_requirements, make_bindings, populate, init_admin, login
 # migrate (future setup module): Unwired after the 0.2.5 rename ran; kept until the setup module owns migrations.
 # Code: migrations/v0.2.5/migrate_0_2_5.py. Handoff: TheOracleMCP entry F052752C-2652-401B-ACF1-7C8DF9279E8E.
 # from migrate_0_2_5 import migrate
@@ -18,7 +18,9 @@ Available commands:
   make packages                 Export every package in the registry, one <name>.json.gz each
   make requirements             Write requirements.txt + requirements-dev.txt from the library primitive rows
   make bindings <urn> [<urn>…]  Write react_src/src/rpc/bindings.ts (+ a copy in the release folder) for the named urn functions
-  install <file>                Install a package file (.json or .json.gz): register → schema → materialize → data → seal
+  install <file>                Install a package file (.json or .json.gz): register → schema → remove → materialize → data → seal
+  rebuild                       Show the scripts that bring the schema to the graph's rows (dry run)
+  rebuild confirm               Run them: create what is missing, rebuild the tables that differ, alter the procedures
   list packages                 Show installed packages and row ownership
   uninstall <name>              Show uninstall plan (dry run)
   uninstall <name> confirm      Execute uninstall
@@ -94,6 +96,16 @@ async def interactive_console(conn):
           await install(conn, path)
         except Exception as e:
           print('Error installing: %s' % e)
+      case ['rebuild']:
+        try:
+          await rebuild(conn, confirm=False)
+        except Exception as e:
+          print('Error rebuilding: %s' % e)
+      case ['rebuild', 'confirm']:
+        try:
+          await rebuild(conn, confirm=True)
+        except Exception as e:
+          print('Error rebuilding: %s' % e)
       case ['init', 'admin']:
         try:
           await init_admin(conn)
