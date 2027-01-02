@@ -32,8 +32,20 @@ class MssqlManagementProvider(ComposedDatabaseManagementProvider):
         return self._generate_create_missing(**params)
       case "merge_row":
         return self._generate_merge_row(params["schema"], params["table"], params["columns"])
+      case "insert_row":
+        return self._generate_insert_row(params["schema"], params["table"], params["columns"])
       case "rebuild":
         return self._generate_rebuild(**params)
+      case "procedures":
+        return self._generate_procedures(params["procedures"], params["structure"])
+      case "drop_removed":
+        return self._generate_drop_removed(params["tables"], params["procedures"])
+      case "park":
+        return self._generate_park(params["schema"], params["table"], params["column"])
+      case "owned_keys":
+        return self._generate_owned_keys(params["schema"], params["table"])
+      case "delete_row":
+        return self._generate_delete_row(params["schema"], params["table"])
       case _:
         logger.error("Unknown generate target '%s'", target)
         return None
@@ -120,9 +132,10 @@ class MssqlManagementProvider(ComposedDatabaseManagementProvider):
   def _generate_rebuild(self, tables: list[dict], columns: list[dict], indexes: list[dict], index_columns: list[dict],
                         constraints: list[dict], constraint_columns: list[dict], structure: EngineStructure) -> str | None:
     # The rows win (Aaron 2026-12-28): the script that rebuilds every declared
-    # table whose columns the engine holds differently, None when none does. A
-    # table differs by its columns' names, order, type, length or nullability;
-    # an index or a constraint alone is not looked at. Each is copied to
+    # table the engine holds differently, None when none does. A table differs
+    # by its columns' names, order, type, length or nullability, or by the
+    # names of its indexes and constraints: an index a release adds to a table
+    # that is otherwise the same is a difference too. Each is copied to
     # <table>_MIGRATION, dropped, created from its rows, filled back by column
     # name and given its indexes and constraints again; a column the rows do
     # not declare is not carried back. The caller runs it whole or not at all.
@@ -144,7 +157,9 @@ class MssqlManagementProvider(ComposedDatabaseManagementProvider):
       if not wanted:
         raise ValueError("%s: declared with no column" % name)
       shape = [(c["pub_name"], c["pt_name"], (c.get("pub_max_length") or c.get("pub_default_length")) if c.get("pub_emits_length") else None, bool(c["pub_is_nullable"])) for c in wanted]
-      if shape != [(c.name, c.type, c.max_length, c.is_nullable) for c in sorted(held[name].columns, key=lambda c: c.position)]:
+      named = {c["pub_name"] for c in constraints if c["ref_table_guid"] == t["key_guid"]} | {i["pub_name"] for i in indexes if i["ref_table_guid"] == t["key_guid"]}
+      if (shape != [(c.name, c.type, c.max_length, c.is_nullable) for c in sorted(held[name].columns, key=lambda c: c.position)]
+          or named != {c.name for c in held[name].constraints} | {i.name for i in held[name].indexes if i.name}):
         rebuild.append(t)
     if not rebuild:
       return None
@@ -197,6 +212,60 @@ class MssqlManagementProvider(ComposedDatabaseManagementProvider):
     # A batch is compiled when it runs: each sees the tables the one before left.
     return "\nGO\n".join("\n".join(batch) for batch in (first, create, fill, again, last))
 
+  def _generate_procedures(self, procedures: list[dict], structure: EngineStructure) -> str | None:
+    # A declared procedure the engine lacks, or holds with another body, is
+    # created or altered from its row; None when every one matches. Both
+    # bodies are compared as this provider emits them, so what the catalogue
+    # does to a header on its own is no difference.
+    held = {p.name: p.body for p in structure.procedures}
+    batches = []
+    for p in procedures:
+      name, body = "%s.%s" % (p["pub_schema"], p["pub_name"]), self._build_procedure_body(p)
+      if not held.get(name) or self._build_procedure_body({**p, "pub_body_mssql": held[name]}) != body:
+        logger.info("Procedure: %s", name)
+        batches.append(body)
+    return "\nGO\n".join(batches) or None
+
+  def _generate_drop_removed(self, tables: list[dict], procedures: list[dict]) -> str | None:
+    # What the rows no longer declare. A procedure goes. A table goes only
+    # when it holds no rows: rows are the installation's, and where they move
+    # is not this script's to decide. The caller names a table that stays.
+    for row in tables + procedures:
+      for field in ("pub_schema", "pub_name"):
+        if not _NAME.fullmatch(row[field]):
+          raise ValueError("not a name: %r" % row[field])
+    batches = ["IF OBJECT_ID(N'[%s].[%s]', N'P') IS NOT NULL DROP PROCEDURE [%s].[%s];" % ((p["pub_schema"], p["pub_name"]) * 2) for p in procedures]
+    # The inner statement is compiled only when it is reached: a table already gone is no error.
+    batches += ["IF OBJECT_ID(N'[%s].[%s]', N'U') IS NOT NULL\nBEGIN\n  IF NOT EXISTS (SELECT 1 FROM [%s].[%s]) DROP TABLE [%s].[%s];\nEND" % ((t["pub_schema"], t["pub_name"]) * 3) for t in tables]
+    return "\nGO\n".join(batches) or None
+
+  def _generate_park(self, schema: str, table: str, column: str) -> str:
+    # A row-by-row merge cannot pass through a reorder: for a moment two rows
+    # would hold one place under a unique constraint. Every place a package
+    # holds that its file could ask for steps aside first, above every place
+    # the table holds and the file gives, and the merge puts back each one the
+    # file still has. Three parameters: the file's highest place, the package,
+    # the file's highest place.
+    for name in (schema, table, column):
+      if not _NAME.fullmatch(name):
+        raise ValueError("not a name: %r" % name)
+    return "UPDATE [%s].[%s] SET [%s] = [%s] + (SELECT MAX([%s]) FROM [%s].[%s]) + ? + 1 WHERE [ref_package_guid] = ? AND [%s] BETWEEN 0 AND ?;" % (
+      schema, table, column, column, column, schema, table, column)
+
+  def _generate_owned_keys(self, schema: str, table: str) -> str:
+    # The keys of the rows one package owns in one table. One parameter: the package.
+    for name in (schema, table):
+      if not _NAME.fullmatch(name):
+        raise ValueError("not a name: %r" % name)
+    return "SELECT [key_guid] FROM [%s].[%s] WHERE [ref_package_guid] = ? FOR JSON PATH;" % (schema, table)
+
+  def _generate_delete_row(self, schema: str, table: str) -> str:
+    # One row by its key. One parameter: the key.
+    for name in (schema, table):
+      if not _NAME.fullmatch(name):
+        raise ValueError("not a name: %r" % name)
+    return "DELETE FROM [%s].[%s] WHERE [key_guid] = ?;" % (schema, table)
+
   def _generate_merge_row(self, schema: str, table: str, columns: list[str]) -> str:
     # One row by its key, one parameter a column in the order given: inserted,
     # or every other column set. The statement the REPL's install writes.
@@ -208,6 +277,18 @@ class MssqlManagementProvider(ComposedDatabaseManagementProvider):
       schema, table, ", ".join("?" for _ in columns), listed,
       ", ".join("T.[%s] = S.[%s]" % (c, c) for c in columns if c != "key_guid") or "T.[key_guid] = S.[key_guid]",
       listed, ", ".join("S.[%s]" % c for c in columns),
+    )
+
+  def _generate_insert_row(self, schema: str, table: str, columns: list[str]) -> str:
+    # One row by its key, one parameter a column in the order given: inserted
+    # when no row holds the key, left as it is when one does. For a table
+    # whose rows are the installation's once they are there.
+    for name in [schema, table] + columns:
+      if not _NAME.fullmatch(name):
+        raise ValueError("not a name: %r" % name)
+    listed = ", ".join("[%s]" % c for c in columns)
+    return "MERGE INTO [%s].[%s] AS T USING (SELECT %s) AS S (%s) ON T.[key_guid] = S.[key_guid] WHEN NOT MATCHED THEN INSERT (%s) VALUES (%s);" % (
+      schema, table, ", ".join("?" for _ in columns), listed, listed, ", ".join("S.[%s]" % c for c in columns),
     )
 
   # -- DDL builders (protected) ----------------------------------------------

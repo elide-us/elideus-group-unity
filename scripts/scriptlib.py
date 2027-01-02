@@ -7,6 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from server.kernel import DATABASE_VERSION
 from server.kernel.database_execution_module import GraphRows, Reflection, package_order, read_sources
 from server.kernel.database_execution_providers import EngineQueries, EngineStructure
+from server.kernel.database_execution_providers.mssql_management_provider import MssqlManagementProvider
 from server.kernel.database_execution_providers.mssql_transaction_provider import MssqlTransactionProvider
 from server.core.rpc_execution_module import render_bindings
 
@@ -303,14 +304,57 @@ async def _load_type_lookup(conn) -> dict[str, str]:
   return {r['pub_name']: r['key_guid'] for r in rows}
 
 
+class _ConsolePool:
+  """The REPL's one connection, handed out the way a pool hands one out: the
+  server's providers run over it unchanged."""
+  def __init__(self, conn):
+    self._conn = conn
+
+  def acquire(self):
+    return self
+
+  async def __aenter__(self):
+    return self._conn
+
+  async def __aexit__(self, *exc):
+    return False
+
+
 class _ConsoleProvider(MssqlTransactionProvider):
   """The transaction provider over the REPL's one connection instead of a pool."""
   def __init__(self, conn):
     super().__init__('')
     self._conn = conn
+    self.pool = _ConsolePool(conn)
 
   async def query(self, query: str, params: tuple | None, context_guid: str):
     return await _query_json(self._conn, query, params or ()) or None
+
+
+async def _operation_texts(conn) -> dict[str, str]:
+  """{operation: its query text}, as the database holds them."""
+  rows = await _query_json(conn, 'SELECT [do].[pub_op], [do].[pub_query_mssql] FROM %s AS [do] FOR JSON PATH' % _kt('db_operations'))
+  return {r['pub_op']: r.get('pub_query_mssql') for r in rows}
+
+
+async def _graph_rows(conn) -> dict[str, list] | None:
+  """The graph's declarations of tables and procedures, by the operations the
+  server itself reads them with: the management provider's generators take
+  these rows as they come. None where the database does not hold the reads
+  yet: a blank database before the kernel's rows are in."""
+  reads = {
+    'tables': 'db:contracts:db:table_read_all:1',
+    'columns': 'db:contracts:db:column_read_all:1',
+    'indexes': 'db:contracts:db:index_read_all:1',
+    'index_columns': 'db:contracts:db:index_column_read_all:1',
+    'constraints': 'db:contracts:db:constraint_read_all:1',
+    'constraint_columns': 'db:contracts:db:constraint_column_read_all:1',
+    'procedures': 'db:contracts:db:procedure_read_all:1',
+  }
+  texts = await _operation_texts(conn)
+  if any(not texts.get(op) for op in reads.values()):
+    return None
+  return {name: await _query_json(conn, texts[op]) for name, op in reads.items()}
 
 
 async def _engine_structure(conn) -> EngineStructure:
@@ -319,8 +363,7 @@ async def _engine_structure(conn) -> EngineStructure:
            'reference_columns': 'db:contracts:db:physical_reference_column_read_all:1'}
   for kind in ('table', 'column', 'index', 'index_column', 'constraint', 'procedure'):
     names['indexes' if kind == 'index' else kind + 's'] = 'db:contracts:db:physical_%s_read_all:1' % kind
-  rows = await _query_json(conn, 'SELECT [do].[pub_op], [do].[pub_query_mssql] FROM %s AS [do] FOR JSON PATH' % _kt('db_operations'))
-  texts = {r['pub_op']: r.get('pub_query_mssql') for r in rows}
+  texts = await _operation_texts(conn)
   missing = sorted(op for op in names.values() if not texts.get(op))
   if missing:
     raise RuntimeError('db_operations: no query text for %s; apply the migration first' % ', '.join(missing))
@@ -1422,21 +1465,37 @@ async def make_bindings(conn, roots: list[str]) -> None:
 # FK dependencies resolve (tables before columns before constraints).
 #
 # Phases (register first, seal last):
-#   1. register        — write the manifest row, pub_is_sealed=0
-#   2. seed_schema     — MERGE every row whose target table already exists
-#                        physically (the type-graph declarations and any
-#                        data for existing tables), auto-injecting
-#                        ref_package_guid into every row whose target table
-#                        has that column
-#   3. materialize     — diff db_tables vs sys.tables; for each
+#   1. register        — write the manifest row, pub_is_sealed=0; the version
+#                        it replaces is kept as pub_last_version
+#   2. seed_schema     — MERGE every graph row whose table exists, with the
+#                        columns the table holds now, and INSERT every data
+#                        row the database lacks and its table can take whole,
+#                        auto-injecting ref_package_guid into every row whose
+#                        target table has that column. A data row that is
+#                        there is never written over. The places the package
+#                        holds under a unique constraint of a graph table are
+#                        parked first, so a reorder merges
+#   3. remove          — delete the graph rows the package owns and the file
+#                        no longer holds: an install over an older version
+#                        leaves the package's graph rows equal to its file
+#   4. materialize     — diff db_tables vs sys.tables; for each
 #                        declared-but-missing table, generate and run DDL
-#                        (CREATE TABLE + indexes + PK/UNIQUE/CHECK + FKs)
-#   4. seed_data       — MERGE the rows deferred from phase 2 (data for
-#                        tables materialize just created), same injection
-#   5. seal            — flip pub_is_sealed=1 on the manifest row
+#                        (CREATE TABLE + indexes + PK/UNIQUE/CHECK + FKs);
+#                        then the schema follows the rows (see rebuild):
+#                        tables that differ rebuilt, procedures brought to
+#                        their rows, what is no longer declared dropped
+#   5. seed_data       — the rows phase 2 cut short or could not place
+#                        (tables phase 4 created or reshaped), by the same
+#                        rule and injection
+#   6. seal            — flip pub_is_sealed=1 on the manifest row; the
+#                        kernel's install first gives its version to
+#                        unpackaged and to the database (database_version)
 #
-# The phase 2/4 split uses the same test materialize does (is the table in
-# sys.tables), so a row is never merged before its table exists.
+# The phase 2/5 split asks one thing of a row: does its table hold every
+# column the row carries. A row is never merged with a column its table lacks.
+#
+# Setup runs these same phases for every package file that is newer than what
+# is installed. Neither does what the other does not.
 #
 # Mid-install crashes leave pub_is_sealed=0 on the manifest row, so
 # re-running detects unsealed packages and the pipeline can resume
@@ -1599,13 +1658,16 @@ def _draw_progress(done: int, total: int, table: str) -> None:
 
 
 async def _merge_rows_phase(conn, rows: list, phase_name: str,
-                            pkg_guid: str | None = None) -> dict[str, int]:
+                            pkg_guid: str | None = None, management=None) -> dict[str, int]:
   """Generic MERGE-each-row helper used by both seed_schema and seed_data
   phases. If pkg_guid is supplied, auto-injects ref_package_guid into each
   row whose target table physically has that column (unless the row already
-  sets it explicitly — author override stays intact). Returns count-by-table
-  dict on success; raises on first error with row index and table name
-  attached to the message."""
+  sets it explicitly — author override stays intact). A graph row is the
+  package's and is written as the file has it. A data row is the
+  installation's once it is there: a package brings one that is missing and
+  never writes over one (Aaron 2027-01-01). Returns the rows written, by
+  table; raises on first error with row index and table name attached to
+  the message."""
   counts: dict[str, int] = {}
   drawn = None
   try:
@@ -1622,11 +1684,15 @@ async def _merge_rows_phase(conn, rows: list, phase_name: str,
         if await _table_has_package_column(conn, schema, table):
           data['ref_package_guid'] = pkg_guid
       try:
-        await _merge(conn, table, 'key_guid', data, schema=schema)
+        if schema == KERNEL_SCHEMA:
+          await _merge(conn, table, 'key_guid', data, schema=schema)
+          written = 1
+        else:
+          written = await _execute(conn, await management.generate(None, 'insert_row', schema=schema, table=table, columns=list(data)), tuple(data.values()))
       except Exception as e:
         raise RuntimeError('%s row %d (%s, key_guid=%s): %s' % (
           phase_name, i, target, data.get('key_guid'), e)) from e
-      counts[target] = counts.get(target, 0) + 1
+      counts[target] = counts.get(target, 0) + written
       # Redraw only when the percent or the table changes, not on every row.
       state = (100 * (i + 1) // len(rows), table)
       if state != drawn:
@@ -1642,6 +1708,137 @@ async def _merge_rows_phase(conn, rows: list, phase_name: str,
 def _print_counts(counts: dict[str, int]) -> None:
   for table in sorted(counts.keys()):
     print('    %-40s %d' % (table, counts[table]))
+
+
+async def _physical_columns(conn) -> dict[str, set[str]]:
+  """{schema.table: its column names} for every table in sys.tables."""
+  rows = await _query_json(
+    conn,
+    """SELECT s.name AS pub_schema, t.name AS pub_name, c.name AS pub_column
+       FROM sys.columns c
+       JOIN sys.tables t ON c.object_id = t.object_id
+       JOIN sys.schemas s ON t.schema_id = s.schema_id
+       FOR JSON PATH"""
+  )
+  held: dict[str, set[str]] = {}
+  for r in rows:
+    held.setdefault('%s.%s' % (r['pub_schema'], r['pub_name']), set()).add(r['pub_column'])
+  return held
+
+
+async def _park_places(conn, management, graph: dict[str, list] | None, package: dict, pkg_guid: str) -> None:
+  """A row-by-row merge cannot pass through a reorder: for a moment two rows
+  would hold one place. Every place the package holds under a unique
+  constraint of a graph table steps aside first, above every place the table
+  holds and the file gives; the merge puts back each one the file still has
+  and _remove_stale takes the rest. A place is a whole number the file
+  gives, never below zero. The constraints are read from the rows; none is
+  named here."""
+  if graph is None:
+    return
+  places: dict[tuple, list[int]] = {}
+  for r in package.get('rows', []):
+    for column, value in (r.get('data') or {}).items():
+      if type(value) is int:
+        places.setdefault((r.get('schema'), r.get('table'), column), []).append(value)
+  tables = {t['key_guid']: t for t in graph['tables']}
+  unique = {c['key_guid']: tables.get(c['ref_table_guid']) for c in graph['constraints'] if c['pe_name'] == 'UNIQUE'}
+  parked: set[tuple] = set()
+  for column in graph['constraint_columns']:
+    table = unique.get(column['ref_constraint_guid'])
+    if table is None or table['pub_schema'] != KERNEL_SCHEMA:
+      continue
+    place = (table['pub_schema'], table['pub_name'], column['pub_name'])
+    given = places.get(place)
+    if place in parked or not given or min(given) < 0 or not await _table_has_package_column(conn, place[0], place[1]):
+      continue
+    parked.add(place)
+    await _execute(conn, await management.generate(None, 'park', schema=place[0], table=place[1], column=place[2]), (max(given), pkg_guid, max(given)))
+
+
+async def _remove_stale(conn, management, graph: dict[str, list] | None, package: dict, pkg_guid: str) -> dict[str, list]:
+  """An install over an older version leaves the package's graph rows equal
+  to its file: a row the package owns in a graph table and the file no
+  longer holds goes, what refers before what is referred to. Only the graph:
+  a row in a data table may be the installation's own by now, and stays.
+  Returns the table and procedure declarations that went."""
+  removed: dict[str, list] = {'tables': [], 'procedures': []}
+  if graph is None:
+    return removed
+  try:
+    exported = {'%s.%s' % (t['pub_schema'], t['pub_name']) for t in await _read_package_table_list(conn)}
+  except ValueError:
+    # No export set yet: a blank database before setup's rows are in. Nothing can be stale.
+    return removed
+  kept: dict[str, set[str]] = {}
+  for r in package.get('rows', []):
+    kept.setdefault('%s.%s' % (r.get('schema'), r.get('table')), set()).add(r['data']['key_guid'].upper())
+  named = {t['key_guid']: '%s.%s' % (t['pub_schema'], t['pub_name']) for t in graph['tables']}
+  refers: dict[str, set[str]] = {}
+  for c in graph['constraints']:
+    if c['pe_name'] == 'FOREIGN_KEY' and c['ref_table_guid'] in named and c.get('ref_referenced_table_guid') in named:
+      refers.setdefault(named[c['ref_table_guid']], set()).add(named[c['ref_referenced_table_guid']])
+  depth: dict[str, int] = {}
+
+  def place(name: str, path: tuple[str, ...]) -> int:
+    if name not in depth:
+      depth[name] = 1 + max((place(other, path + (name,)) for other in sorted(refers.get(name, ())) if other != name and other not in path), default=0)
+    return depth[name]
+
+  gone: set[str] = set()
+  for name in sorted((t for t in exported if t.startswith(KERNEL_SCHEMA + '.')), key=lambda t: (-place(t, ()), t)):
+    schema, table = name.split('.', 1)
+    if not await _table_has_package_column(conn, schema, table):
+      continue
+    owned = await _query_json(conn, await management.generate(None, 'owned_keys', schema=schema, table=table), (pkg_guid,))
+    stale = [r['key_guid'].upper() for r in owned if r['key_guid'].upper() not in kept.get(name, set())]
+    if not stale:
+      continue
+    text = await management.generate(None, 'delete_row', schema=schema, table=table)
+    for key in stale:
+      await _execute(conn, text, (key,))
+    gone.update(stale)
+    print('    %-40s %d removed' % (name, len(stale)))
+  if not gone:
+    print('    nothing to remove')
+  return {'tables': [t for t in graph['tables'] if t['key_guid'].upper() in gone],
+          'procedures': [p for p in graph['procedures'] if p['key_guid'].upper() in gone]}
+
+
+async def _conform_schema(conn, management, removed: dict[str, list]) -> list[str]:
+  """The schema follows the rows, after _materialize has created what was
+  missing. A declared table the engine holds with other columns, indexes or
+  constraints is rebuilt from its rows, its data carried over by column
+  name, all of them in one transaction; read again afterwards, a table that
+  still differs is an error. A procedure is brought to its row. What the
+  rows no longer declare goes, a table only when it is empty. The scripts
+  are the management provider's, the same Setup runs. Returns what was done."""
+  done: list[str] = []
+  graph = await _graph_rows(conn)
+  if graph is None:
+    return done
+  declared = {name: graph[name] for name in ('tables', 'columns', 'indexes', 'index_columns', 'constraints', 'constraint_columns')}
+  script = await management.generate(None, 'rebuild', **declared, structure=await _engine_structure(conn))
+  if script is not None:
+    batches = await management.alter(None, 'script', script=script)
+    if await management.generate(None, 'rebuild', **declared, structure=await _engine_structure(conn)) is not None:
+      raise RuntimeError('tables still differ from their rows after the rebuild')
+    done.append('rebuilt the tables that differed from their rows (%d batches)' % batches)
+  structure = await _engine_structure(conn)
+  script = await management.generate(None, 'procedures', procedures=graph['procedures'], structure=structure)
+  if script is not None:
+    done.append('brought the procedures to their rows (%d batches)' % await management.alter(None, 'script', script=script))
+  held = {t.name for t in structure.tables} | {p.name for p in structure.procedures}
+  tables = [t for t in removed['tables'] if '%s.%s' % (t['pub_schema'], t['pub_name']) in held]
+  procedures = [p for p in removed['procedures'] if '%s.%s' % (p['pub_schema'], p['pub_name']) in held]
+  script = await management.generate(None, 'drop_removed', tables=tables, procedures=procedures)
+  if script is not None:
+    done.append('dropped what the rows no longer declare (%d batches)' % await management.alter(None, 'script', script=script))
+    physical = await _existing_table_names(conn)
+    left = sorted(name for name in ('%s.%s' % (t['pub_schema'], t['pub_name']) for t in tables) if name in physical)
+    if left:
+      done.append('no longer declared and not empty, left in place: %s' % ', '.join(left))
+  return done
 
 
 async def install(conn, path: str) -> None:
@@ -1665,67 +1862,105 @@ async def install(conn, path: str) -> None:
 
   rows = package.get('rows', [])
 
-  # Rows whose target table is already physical merge now; the rest wait
-  # for materialize. Same membership test _materialize uses.
-  existing = await _existing_table_names(conn)
-  ready_rows = [r for r in rows if '%s.%s' % (r.get('schema'), r.get('table')) in existing]
-  deferred_rows = [r for r in rows if '%s.%s' % (r.get('schema'), r.get('table')) not in existing]
+  # A graph row merges now with the columns its table holds, so what refers
+  # to it finds it and every place is back before the schema is read; cut
+  # short, or with no table yet, it merges whole after phase 4, which creates
+  # what is missing and reshapes what differs. A data row is written once,
+  # whole, when its table can take it.
+  held = await _physical_columns(conn)
+  ready_rows, deferred_rows = [], []
+  for r in rows:
+    columns = held.get('%s.%s' % (r.get('schema'), r.get('table')))
+    data = r.get('data') or {}
+    if columns is not None and set(data) <= columns:
+      ready_rows.append(r)
+      continue
+    deferred_rows.append(r)
+    if columns is not None and r.get('schema') == KERNEL_SCHEMA:
+      ready_rows.append({**r, 'data': {column: value for column, value in data.items() if column in columns}})
 
   print('Installing %s v%s' % (pkg_name, pkg_version))
-  print('  rows: %d (%d ready, %d deferred to materialize)' % (
+  print('  rows: %d (%d now, %d after the schema)' % (
     len(rows), len(ready_rows), len(deferred_rows)))
 
   manifest_guid = _guid(MANIFEST_TABLE, pkg_name)
+  management = MssqlManagementProvider(_ConsoleProvider(conn))
 
   # ---- Phase 1: register (manifest row, owned by itself, unsealed; the
   # sealed version being replaced becomes pub_last_version; NULL on a first
-  # install, where the installer's unsealed row is not a previous version) ----
+  # install, where the installer's unsealed row is not a previous version;
+  # kept as it is when an install is taken up again) ----
   print('Phase 1: register')
   try:
     existing = await _query_json(
-      conn, f"SELECT pub_version FROM {_mt()} WHERE key_guid = ? AND pub_is_sealed = 1 FOR JSON PATH", (manifest_guid,))
-    await _merge(conn, MANIFEST_TABLE, 'key_guid', {
+      conn, f"SELECT pub_version, pub_last_version, pub_is_sealed FROM {_mt()} WHERE key_guid = ? FOR JSON PATH, INCLUDE_NULL_VALUES", (manifest_guid,))
+    values = {
       'key_guid': manifest_guid,
       'ref_package_guid': manifest_guid,
       'pub_name': pkg_name,
       'pub_version': pkg_version,
-      'pub_last_version': existing[0]['pub_version'] if existing else None,
       'pub_is_sealed': 0,
-    }, schema=MANIFEST_SCHEMA)
-    print('    %s v%s registered (unsealed, replacing %s)' % (pkg_name, pkg_version, existing[0]['pub_version'] if existing else 'nothing'))
+    }
+    if not existing:
+      values['pub_last_version'] = replaced = None
+    elif existing[0]['pub_is_sealed']:
+      values['pub_last_version'] = replaced = existing[0]['pub_version']
+    else:
+      replaced = existing[0]['pub_last_version']
+    await _merge(conn, MANIFEST_TABLE, 'key_guid', values, schema=MANIFEST_SCHEMA)
+    print('    %s v%s registered (unsealed, replacing %s)' % (pkg_name, pkg_version, replaced or 'nothing'))
   except Exception as e:
     print('  FAILED: %s' % e)
     return
 
-  # ---- Phase 2: seed rows whose tables already exist ----
+  # ---- Phase 2: seed the rows their tables can take as they stand ----
   print('Phase 2: seed_schema')
   try:
-    counts = await _merge_rows_phase(conn, ready_rows, 'seed_schema', pkg_guid=manifest_guid)
+    await _park_places(conn, management, await _graph_rows(conn), package, manifest_guid)
+    counts = await _merge_rows_phase(conn, ready_rows, 'seed_schema', pkg_guid=manifest_guid, management=management)
     _print_counts(counts)
   except Exception as e:
     print('  FAILED: %s' % e)
     return
 
-  # ---- Phase 3: materialize ----
-  print('Phase 3: materialize')
+  # ---- Phase 3: remove the graph rows the file no longer holds ----
+  print('Phase 3: remove')
+  try:
+    removed = await _remove_stale(conn, management, await _graph_rows(conn), package, manifest_guid)
+  except Exception as e:
+    print('  FAILED: %s' % e)
+    return
+
+  # ---- Phase 4: materialize, then the schema follows the rows ----
+  print('Phase 4: materialize')
   try:
     await _materialize(conn)
+    for line in await _conform_schema(conn, management, removed):
+      print('  %s' % line)
   except Exception as e:
     print('  FAILED: %s' % e)
     return
 
-  # ---- Phase 4: seed rows deferred until their tables were materialized ----
-  print('Phase 4: seed_data')
+  # ---- Phase 5: seed rows deferred until their tables could take them ----
+  print('Phase 5: seed_data')
   try:
-    counts = await _merge_rows_phase(conn, deferred_rows, 'seed_data', pkg_guid=manifest_guid)
+    counts = await _merge_rows_phase(conn, deferred_rows, 'seed_data', pkg_guid=manifest_guid, management=management)
     _print_counts(counts)
   except Exception as e:
     print('  FAILED: %s' % e)
     return
 
-  # ---- Phase 5: seal ----
-  print('Phase 5: seal')
+  # ---- Phase 6: seal ----
+  print('Phase 6: seal')
   try:
+    if manifest_guid == KERNEL_GUID:
+      # The install's own record, as its manifest row is: what stands on the
+      # kernel takes its version. unpackaged, this installation's own data
+      # with no file, and the database itself (Aaron 2027-01-01).
+      await _merge(conn, MANIFEST_TABLE, 'key_guid', {'key_guid': UNPACKAGED_GUID, 'pub_version': pkg_version}, schema=MANIFEST_SCHEMA)
+      await _merge(conn, 'service_system_configuration', 'key_guid',
+                   {'key_guid': _guid('service_system_configuration', 'database_version'), 'pub_value': pkg_version}, schema=MANIFEST_SCHEMA)
+      print('    unpackaged and the database at v%s' % pkg_version)
     await _execute(
       conn,
       'UPDATE %s SET pub_is_sealed = 1 WHERE key_guid = ?' % _mt(),
@@ -1737,6 +1972,73 @@ async def install(conn, path: str) -> None:
     return
 
   print('Install complete.')
+
+
+# =============================================================================
+# rebuild
+# =============================================================================
+#
+# The schema follows the rows: the step Setup runs after it installs a
+# package, by hand. Reads the engine's own report of its tables and
+# procedures, compares it with the graph's rows, and brings the database to
+# the rows:
+#   - what is declared and missing is created
+#   - a declared table held with other columns, indexes or constraints is
+#     rebuilt from its rows, its data carried over by column name
+#     (<table>_MIGRATION), all of them in one transaction
+#   - a procedure held with another body is altered from its row
+#
+# populate is the same comparison the other way: it takes the engine's
+# report into the rows. After version scripts applied by hand, rebuild makes
+# the physical order the declared one before populate reads it.
+#
+# Every script is the management provider's, the same text Setup runs.
+#
+# Default: dry run. Prints the scripts and changes nothing.
+# Pass confirm=True to execute.
+# =============================================================================
+
+async def rebuild(conn, confirm: bool = False) -> None:
+  graph = await _graph_rows(conn)
+  if graph is None:
+    raise RuntimeError('db_operations: no query text for the graph reads; install the kernel package first')
+  management = MssqlManagementProvider(_ConsoleProvider(conn))
+  declared = {name: graph[name] for name in ('tables', 'columns', 'indexes', 'index_columns', 'constraints', 'constraint_columns')}
+
+  async def scripts() -> list[tuple[str, str | None]]:
+    structure = await _engine_structure(conn)
+    held = {p.name for p in structure.procedures}
+    return [
+      ('create what is declared and missing', await management.generate(
+        None, 'create_missing', **declared, procedures=graph['procedures'],
+        physical_tables=[dict(zip(('ss_name', 'st_name'), t.name.split('.', 1))) for t in structure.tables],
+        physical_procedures=[dict(zip(('ss_name', 'sp_name'), p.name.split('.', 1))) for p in structure.procedures])),
+      ('rebuild the tables that differ from their rows', await management.generate(None, 'rebuild', **declared, structure=structure)),
+      # A procedure that is missing is in the first script already.
+      ('bring the procedures to their rows', await management.generate(
+        None, 'procedures', structure=structure,
+        procedures=[p for p in graph['procedures'] if '%s.%s' % (p['pub_schema'], p['pub_name']) in held])),
+    ]
+
+  if not confirm:
+    for title, script in await scripts():
+      print('-- %s: %s' % (title, 'nothing to do' if script is None else ''))
+      if script is not None:
+        print(script)
+    print()
+    print('This is a dry run. To execute, run: rebuild confirm')
+    return
+
+  # Each script sees what the one before left: the engine is read again before every one.
+  for step in range(3):
+    title, script = (await scripts())[step]
+    if script is None:
+      print('  %s: nothing to do' % title)
+      continue
+    print('  %s: %d batches' % (title, await management.alter(None, 'script', script=script)))
+  if (await scripts())[1][1] is not None:
+    raise RuntimeError('tables still differ from their rows after the rebuild')
+  print('Rebuild complete.')
 
 
 # =============================================================================
